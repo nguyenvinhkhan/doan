@@ -321,8 +321,8 @@ export default function Realtime() {
       <div style={S.header}>
         <div style={S.brand}>
           <div style={S.brandDot} />
-          <span style={S.brandText}>FaceAttend</span>
-          <span style={S.brandSub}>Hệ thống điểm danh</span>
+          <span style={S.brandText}>Nguyễn Vĩnh Khan</span>
+          <span style={S.brandSub}>Hệ thống chấm công thông minh sử dụng kỹ thuật nhận diện khuôn mặt</span>
         </div>
         <div style={S.clock}>
           <div style={S.clockTime}>
@@ -438,7 +438,7 @@ export default function Realtime() {
             <div style={S.controls}>
               <button onClick={captureAndSend} disabled={scanning}
                 style={{ ...S.btnCapture, ...(faceDetected ? {} : { opacity: 0.6 }) }}>
-                {scanning ? "⏳ Đang quét..." : "📸 Điểm Danh"}
+                {scanning ? "⏳ Đang quét..." : "📸 Checkin"}
               </button>
               <button onClick={toggleAuto}
                 style={{ ...S.btnAuto, ...(autoScan ? S.btnAutoOn : {}) }}>
