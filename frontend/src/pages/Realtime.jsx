@@ -6,12 +6,67 @@ const API_BASE = import.meta.env.VITE_API_URL  || "http://localhost:8000";
 const FACEAPI_CDN = "https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js";
 const MODELS_URL  = "https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@0.22.2/weights";
 
-function getStreamUrl(url) {
-  if (!url) return url;
-  if (window.location.protocol === "https:" && url.startsWith("http://"))
-    return `${API_BASE}/proxy/stream?url=${encodeURIComponent(url)}`;
-  return url;
+// ── Camera IP: helpers ───────────────────────────────────────────────────────
+const IP_HISTORY_KEY = "ip_camera_history";
+const IP_MAX_RETRY   = 4;       // số lần tự kết nối lại tối đa
+const IP_CONNECT_MS  = 10000;   // chờ frame đầu tiên tối đa 10 giây
+const IP_FREEZE_MS   = 20000;   // hình đứng quá 20 giây -> kết nối lại
+const IP_PRESETS = [
+  { label: "DroidCam",            url: "http://192.168.1.x:4747/mjpegfeed" },
+  { label: "IP Webcam (Android)", url: "http://192.168.1.x:8080/video" },
+  { label: "MJPEG Stream",        url: "http://192.168.1.x/mjpg/video.mjpg" },
+];
+
+function loadIpHistory() {
+  try { return JSON.parse(localStorage.getItem(IP_HISTORY_KEY)) || []; } catch { return []; }
 }
+
+// Tự thêm http:// nếu thiếu, trả "" nếu URL không hợp lệ
+function normalizeUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) u = "http://" + u;
+  try { new URL(u); return u; } catch { return ""; }
+}
+
+function isPrivateHost(url) {
+  try {
+    const h = new URL(url).hostname;
+    return h === "localhost" || h.endsWith(".local") ||
+      /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h);
+  } catch { return false; }
+}
+
+function shortUrl(url) {
+  try { const u = new URL(url); return u.host + (u.pathname !== "/" ? u.pathname : ""); } catch { return url; }
+}
+
+// Cache-buster dùng "?" hoặc "&" tuỳ URL đã có query chưa
+function buildStreamUrl(url, useProxy) {
+  const base = useProxy ? `${API_BASE}/proxy/stream?url=${encodeURIComponent(url)}` : url;
+  return base + (base.includes("?") ? "&" : "?") + "_t=" + Date.now();
+}
+
+// Hỏi backend lý do thật sự khi proxy thất bại (<img> không đọc được thông báo lỗi)
+async function probeProxy(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const r = await fetch(`${API_BASE}/proxy/stream?url=${encodeURIComponent(url)}`, { signal: ctrl.signal });
+    if (r.ok) { ctrl.abort(); return null; }
+    const j = await r.json().catch(() => null);
+    return j?.detail?.msg || `Backend trả về lỗi ${r.status}`;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+
+function explainIpError(url, viaProxy) {
+  if (window.location.protocol === "https:" && isPrivateHost(url))
+    return "Trang đang chạy HTTPS nên phải đi qua backend trên Render, nhưng Render không truy cập được IP nội bộ (192.168.x.x). Hãy chạy frontend + backend ở máy local cùng mạng với camera, hoặc dùng tunnel HTTPS (ngrok / cloudflared) cho camera.";
+  if (viaProxy)
+    return "Backend không kết nối được camera. Kiểm tra camera đang bật, đúng IP/cổng và backend cùng mạng với camera.";
+  return "Không nhận được hình từ camera. Kiểm tra IP/cổng, đường dẫn stream (VD: /video, /mjpegfeed) và thiết bị cùng mạng Wi-Fi với camera.";
+}
+
 
 export default function Realtime() {
   const videoRef    = useRef(null);
@@ -26,9 +81,21 @@ export default function Realtime() {
   const scanningRef  = useRef(false);
   const autoRef      = useRef(false);
   const cooldownRef  = useRef(false); // chặn chụp ngay sau khi điểm danh xong
+  const ipActiveRef   = useRef(false); // đang ở chế độ camera IP (bỏ qua sự kiện sau khi tắt)
+  const ipUrlRef      = useRef("");
+  const ipProxyRef    = useRef(false); // đang đi qua proxy backend
+  const ipAttemptRef  = useRef(0);
+  const ipEverLiveRef = useRef(false);
+  const ipTimerRef    = useRef(null);
 
   const [camMode, setCamMode]     = useState("webcam");
-  const [ipUrl, setIpUrl]         = useState("http://192.168.1.3:4747/mjpegfeed");
+  const [ipUrl, setIpUrl]         = useState(() => loadIpHistory()[0] || "");
+  const [ipHistory, setIpHistory] = useState(loadIpHistory);
+  const [ipStatus, setIpStatus]   = useState("idle");   // idle | connecting | live | reconnecting | error
+  const [ipError, setIpError]     = useState("");
+  const [ipFormError, setIpFormError] = useState("");
+  const [ipViaProxy, setIpViaProxy]   = useState(false);
+  const [ipRetry, setIpRetry]     = useState(0);
   const [isIPMode, setIsIPMode]   = useState(false);
   const [stream, setStream]       = useState(false);
   const [wsStatus, setWsStatus]   = useState("disconnected");
@@ -141,15 +208,104 @@ export default function Realtime() {
     }
   };
 
+  // ── Camera IP: kết nối / tự phục hồi ────────────────────────────────────────
+  const clearIpTimer = () => { clearTimeout(ipTimerRef.current); ipTimerRef.current = null; };
+
+  const saveIpHistory = (url) => {
+    const next = [url, ...loadIpHistory().filter(u => u !== url)].slice(0, 5);
+    try { localStorage.setItem(IP_HISTORY_KEY, JSON.stringify(next)); } catch {}
+    setIpHistory(next);
+  };
+
+  // Gán src cho <img>. MJPEG không có sự kiện "kết thúc", chỉ onLoad khi có frame đầu
+  const loadIpStream = (useProxy) => {
+    const img = imgRef.current;
+    if (!img || !ipActiveRef.current) return;
+    clearIpTimer();
+    ipProxyRef.current = useProxy;
+    setIpViaProxy(useProxy);
+    setIpStatus(ipAttemptRef.current > 0 ? "reconnecting" : "connecting");
+    img.src = buildStreamUrl(ipUrlRef.current, useProxy);
+    ipTimerRef.current = setTimeout(() => handleIpFail("timeout"), IP_CONNECT_MS);
+  };
+
+  const handleIpLoad = () => {
+    if (!ipActiveRef.current) return;
+    clearIpTimer();
+    ipAttemptRef.current = 0;
+    ipEverLiveRef.current = true;
+    setIpRetry(0);
+    setIpError("");
+    setIpStatus("live");
+  };
+
+  const handleIpFail = (reason) => {
+    if (!ipActiveRef.current) return;
+    clearIpTimer();
+    const img = imgRef.current;
+
+    // Hết thời gian chờ nhưng thực ra đã có frame -> vẫn đang phát
+    if (reason === "timeout" && img && img.naturalWidth > 0) { handleIpLoad(); return; }
+
+    // Lần đầu thất bại ở chế độ trực tiếp -> thử proxy backend
+    // (khắc phục camera thiếu CORS; mixed-content đã được xử lý từ đầu)
+    if (!ipProxyRef.current && !ipEverLiveRef.current && reason !== "frozen") {
+      loadIpStream(true);
+      return;
+    }
+
+    ipAttemptRef.current += 1;
+    setIpRetry(ipAttemptRef.current);
+
+    if (ipAttemptRef.current > IP_MAX_RETRY) {
+      // Bỏ cuộc: hiện lỗi, các sự kiện còn sót sẽ bị bỏ qua vì ipActiveRef = false
+      ipActiveRef.current = false;
+      setIpStatus("error");
+      const url = ipUrlRef.current, viaProxy = ipProxyRef.current;
+      setIpError(explainIpError(url, viaProxy));
+      if (viaProxy) probeProxy(url).then(msg => { if (msg) setIpError(msg); });
+      if (img) img.src = "";
+      return;
+    }
+
+    // Kết nối lại với thời gian chờ tăng dần: 2s, 4s, 6s, 8s
+    setIpStatus("reconnecting");
+    ipTimerRef.current = setTimeout(() => loadIpStream(ipProxyRef.current), 2000 * ipAttemptRef.current);
+  };
+
+  const needsProxy = (url) => window.location.protocol === "https:" && url.startsWith("http://");
+
   const startIPCamera = () => {
-    if (!ipUrl) return;
+    const url = normalizeUrl(ipUrl);
+    if (!url) {
+      setIpFormError("URL không hợp lệ. Ví dụ: http://192.168.1.5:4747/mjpegfeed");
+      return;
+    }
+    setIpFormError("");
     stopCamera();
+    setIpUrl(url);
+    ipUrlRef.current = url;
+    ipActiveRef.current = true;
+    ipAttemptRef.current = 0;
+    ipEverLiveRef.current = false;
+    setIpError("");
+    setIpRetry(0);
     setIsIPMode(true);
     setStream(true);
     setShowIpForm(false);
-    setTimeout(() => {
-      if (imgRef.current) imgRef.current.src = getStreamUrl(ipUrl) + "?t=" + Date.now();
-    }, 100);
+    saveIpHistory(url);
+    // https + camera http: trình duyệt chặn mixed-content -> bắt buộc qua proxy
+    setTimeout(() => loadIpStream(needsProxy(url)), 100);
+  };
+
+  const retryIpCamera = () => {
+    if (!ipUrlRef.current) return;
+    ipActiveRef.current = true;
+    ipAttemptRef.current = 0;
+    ipEverLiveRef.current = false;
+    setIpError("");
+    setIpRetry(0);
+    loadIpStream(needsProxy(ipUrlRef.current));
   };
 
   const stopCamera = () => {
@@ -158,11 +314,39 @@ export default function Realtime() {
     setAutoScan(false);
     setFaceDetected(false);
     autoRef.current = false;
+    ipActiveRef.current = false;
+    clearIpTimer();
+    setIpStatus("idle");
+    setIpError("");
     if (imgRef.current) imgRef.current.src = "";
     if (streamRef.current) { streamRef.current.getTracks().forEach(t => t.stop()); streamRef.current = null; }
     if (videoRef.current)  { videoRef.current.src = ""; videoRef.current.srcObject = null; }
     stopDetectLoop();
   };
+
+  // Phát hiện hình đứng (camera rớt mạng nhưng <img> không báo lỗi) -> tự kết nối lại
+  useEffect(() => {
+    if (!isIPMode || ipStatus !== "live") return;
+    const c = document.createElement("canvas");
+    c.width = 24; c.height = 24;
+    let last = null, lastChange = Date.now();
+    const t = setInterval(() => {
+      const img = imgRef.current;
+      if (!img || !img.naturalWidth) return;
+      try {
+        const ctx = c.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, 24, 24);
+        const d = ctx.getImageData(0, 0, 24, 24).data;
+        let h = 0;
+        for (let i = 0; i < d.length; i += 4) h = (h * 31 + d[i] + d[i + 1] * 3 + d[i + 2] * 7) | 0;
+        if (h !== last) { last = h; lastChange = Date.now(); }
+        else if (Date.now() - lastChange > IP_FREEZE_MS) { lastChange = Date.now(); handleIpFail("frozen"); }
+      } catch { /* canvas bị taint (thiếu CORS) -> bỏ qua watchdog */ }
+    }, 5000);
+    return () => clearInterval(t);
+  }, [isIPMode, ipStatus]);
+
+  useEffect(() => () => { ipActiveRef.current = false; clearTimeout(ipTimerRef.current); }, []);
 
   // ── Detect loop — vẽ bounding box realtime ───────────────────────────────────
   const startDetectLoop = useCallback(() => {
@@ -272,6 +456,7 @@ export default function Realtime() {
     const source = isIPMode ? imgRef.current : videoRef.current;
     if (!source) return;
     if (!isIPMode && !videoRef.current?.videoWidth) return;
+    if (isIPMode && !imgRef.current?.naturalWidth) return;   // camera IP chưa có hình
 
     const canvas = captureRef.current;
     const MAX_SIZE = 640;
@@ -358,15 +543,29 @@ export default function Realtime() {
             <div style={S.ipForm}>
               <div style={S.ipFormTitle}>🌐 Kết nối Camera IP</div>
               <div style={S.ipExamples}>
-                <span style={S.ipLabel}>Ví dụ:</span>
-                {[
-                  { label: "IP Webcam (Android)", url: "http://192.168.1.x:8080/video" },
-                  { label: "MJPEG Stream",         url: "http://192.168.1.x/mjpg/video.mjpg" },
-                ].map(ex => (
-                  <button key={ex.label} onClick={() => setIpUrl(ex.url)} style={S.ipExample}>{ex.label}</button>
+                <span style={S.ipLabel}>Mẫu:</span>
+                {IP_PRESETS.map(ex => (
+                  <button key={ex.label} onClick={() => { setIpUrl(ex.url); setIpFormError(""); }} style={S.ipExample}>{ex.label}</button>
                 ))}
               </div>
-              <input style={S.ipInput} value={ipUrl} onChange={e => setIpUrl(e.target.value)} placeholder="Nhập URL camera IP..." />
+              {ipHistory.length > 0 && (
+                <div style={S.ipExamples}>
+                  <span style={S.ipLabel}>Gần đây:</span>
+                  {ipHistory.map(u => (
+                    <button key={u} title={u} onClick={() => { setIpUrl(u); setIpFormError(""); }} style={S.ipExample}>🕘 {shortUrl(u)}</button>
+                  ))}
+                </div>
+              )}
+              <input style={S.ipInput} value={ipUrl} inputMode="url" autoCapitalize="off" spellCheck={false}
+                onChange={e => { setIpUrl(e.target.value); setIpFormError(""); }}
+                onKeyDown={e => e.key === "Enter" && startIPCamera()}
+                placeholder="VD: 192.168.1.5:4747/mjpegfeed" />
+              {ipFormError && <div style={S.ipFormError}>{ipFormError}</div>}
+              <div style={S.ipHint}>
+                💡 Tự thêm http:// nếu thiếu. Hệ thống tự dùng proxy backend khi trang chạy HTTPS hoặc camera thiếu CORS.
+                {window.location.protocol === "https:" && isPrivateHost(normalizeUrl(ipUrl)) &&
+                  " ⚠ IP nội bộ không truy cập được từ backend Render — hãy chạy local hoặc dùng tunnel HTTPS."}
+              </div>
               <div style={{ display: "flex", gap: "8px" }}>
                 <button onClick={startIPCamera} style={S.btnConnect}>▶ Kết nối</button>
                 <button onClick={() => setShowIpForm(false)} style={S.btnCancel}>Hủy</button>
@@ -379,6 +578,7 @@ export default function Realtime() {
             <video ref={videoRef} autoPlay muted playsInline crossOrigin="anonymous"
               style={{ ...S.video, display: (stream && !isIPMode) ? "block" : "none" }} />
             <img ref={imgRef} alt="IP Camera" crossOrigin="anonymous"
+              onLoad={handleIpLoad} onError={() => handleIpFail("error")}
               style={{ ...S.video, display: (stream && isIPMode) ? "block" : "none", objectFit: "cover" }} />
 
             {/* Canvas bounding box — chồng lên video */}
@@ -430,6 +630,27 @@ export default function Realtime() {
               </div>
             )}
 
+            {/* Trạng thái camera IP */}
+            {isIPMode && stream && (ipStatus === "connecting" || ipStatus === "reconnecting" || ipStatus === "live") && (
+              <div style={{ ...S.ipBadge, ...(ipStatus === "live" ? S.ipBadgeLive : S.ipBadgeWait) }}>
+                {ipStatus === "live" && `🟢 Camera IP đang phát${ipViaProxy ? " · proxy" : ""}`}
+                {ipStatus === "connecting" && "⏳ Đang kết nối camera..."}
+                {ipStatus === "reconnecting" && `🔄 Mất tín hiệu, kết nối lại (${Math.min(ipRetry, IP_MAX_RETRY)}/${IP_MAX_RETRY})...`}
+              </div>
+            )}
+
+            {isIPMode && ipStatus === "error" && (
+              <div style={S.ipErrorBox}>
+                <div style={{ fontSize: "34px" }}>📡</div>
+                <div style={{ color: "#ff5c5c", fontWeight: 700, fontSize: "16px" }}>Không kết nối được camera IP</div>
+                <div style={S.ipErrorMsg}>{ipError}</div>
+                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
+                  <button onClick={retryIpCamera} style={S.btnConnect}>🔄 Thử lại</button>
+                  <button onClick={() => { stopCamera(); setCamMode("ip"); setShowIpForm(true); }} style={S.btnCancel}>Đổi camera</button>
+                </div>
+              </div>
+            )}
+
             <canvas ref={captureRef} style={{ display: "none" }} />
           </div>
 
@@ -444,6 +665,9 @@ export default function Realtime() {
                 style={{ ...S.btnAuto, ...(autoScan ? S.btnAutoOn : {}) }}>
                 {autoScan ? "⏸ Dừng tự động" : "🔄 Tự động"}
               </button>
+              {isIPMode && (
+                <button onClick={retryIpCamera} style={S.btnAuto}>📡 Kết nối lại</button>
+              )}
               <button onClick={stopCamera} style={S.btnStop}>■ Tắt camera</button>
             </div>
           )}
@@ -592,6 +816,13 @@ const S = {
   btnAuto:     { background: "rgba(255,255,255,0.07)", color: "rgba(255,255,255,0.6)", border: "1px solid rgba(255,255,255,0.12)", borderRadius: "10px", padding: "12px 20px", cursor: "pointer", fontSize: "14px", fontFamily: "inherit" },
   btnAutoOn:   { background: "rgba(0,229,255,0.15)", color: "#00e5ff", borderColor: "rgba(0,229,255,0.4)" },
   btnStop:     { background: "rgba(255,92,92,0.1)", color: "#ff5c5c", border: "1px solid rgba(255,92,92,0.3)", borderRadius: "10px", padding: "12px 20px", cursor: "pointer", fontSize: "14px", fontFamily: "inherit" },
+  ipFormError: { color: "#ff5c5c", fontSize: "13px" },
+  ipHint: { color: "rgba(255,255,255,0.35)", fontSize: "12px", lineHeight: 1.5 },
+  ipBadge: { position: "absolute", top: "12px", left: "12px", borderRadius: "20px", padding: "5px 12px", fontSize: "12px", fontWeight: 600, border: "1px solid", background: "rgba(0,0,0,0.6)", pointerEvents: "none" },
+  ipBadgeLive: { color: "#00ff88", borderColor: "rgba(0,255,136,0.4)" },
+  ipBadgeWait: { color: "#ffd600", borderColor: "rgba(255,214,0,0.4)" },
+  ipErrorBox: { position: "absolute", inset: 0, background: "rgba(7,16,31,0.92)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "10px", padding: "20px", textAlign: "center", overflowY: "auto" },
+  ipErrorMsg: { color: "rgba(255,255,255,0.55)", fontSize: "13px", lineHeight: 1.6, maxWidth: "480px" },
   hint: { textAlign: "center", color: "rgba(255,255,255,0.3)", fontSize: "13px", padding: "4px 0" },
   resultCard: { display: "flex", alignItems: "center", gap: "14px", background: "rgba(255,255,255,0.04)", border: "1px solid", borderRadius: "14px", padding: "16px 20px", animation: "slideIn .3s ease" },
   resultIcon: { fontSize: "28px", flexShrink: 0 },
