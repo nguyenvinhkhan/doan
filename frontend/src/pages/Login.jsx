@@ -35,7 +35,7 @@ export default function Login() {
             </svg>
           </div>
           <h1 style={styles.title}>FaceAttend</h1>
-          <p style={styles.subtitle}>Hệ thống điểm danh thông minh</p>
+          <p style={styles.subtitle}>Hệ thống chấm công thông minh</p>
         </div>
 
         <form onSubmit={handleSubmit} style={styles.form}>
