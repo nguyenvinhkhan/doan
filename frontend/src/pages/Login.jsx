@@ -34,7 +34,7 @@ export default function Login() {
               <circle cx="16" cy="16" r="14" stroke="#00e5ff" strokeWidth="1.5" opacity="0.3"/>
             </svg>
           </div>
-          <h1 style={styles.title}>FaceAttend</h1>
+          <h1 style={styles.title}>Nguyễn Vĩnh Khan</h1>
           <p style={styles.subtitle}>Hệ thống chấm công thông minh</p>
         </div>
 
