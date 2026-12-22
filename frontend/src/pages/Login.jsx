@@ -34,8 +34,8 @@ export default function Login() {
               <circle cx="16" cy="16" r="14" stroke="#00e5ff" strokeWidth="1.5" opacity="0.3"/>
             </svg>
           </div>
-          <h1 style={styles.title}>Nguyễn Vĩnh Khan</h1>
-          <p style={styles.subtitle}>Hệ thống chấm công thông minh</p>
+          <h1 style={styles.title}>FaceAttend</h1>
+          <p style={styles.subtitle}>Hệ thống điểm danh thông minh</p>
         </div>
 
         <form onSubmit={handleSubmit} style={styles.form}>

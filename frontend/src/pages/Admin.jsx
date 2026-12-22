@@ -1,9 +1,10 @@
 import { useState, useEffect } from "react";
 import api from "../api/axios";
 import { useAuth } from "../context/AuthContext";
+import { fmtMin, fmtCredit } from "../utils/format";
 
 export default function Admin() {
-  const [tab, setTab]         = useState("attendance");
+  const [tab, setTab]         = useState(() => new URLSearchParams(window.location.search).get("tab") || "attendance");
   // Accounts state
   const { user: me } = useAuth();
   const [users, setUsers]         = useState([]);
@@ -91,6 +92,128 @@ export default function Admin() {
 
   useEffect(() => { if (tab === "accounts") loadUsers(); }, [tab]);
 
+  // ── Trùng khuôn mặt ────────────────────────────────────────────────────────
+  const [conflicts, setConflicts]       = useState([]);
+  const [faceStatus, setFaceStatus]     = useState("open");
+  const [faceLoading, setFaceLoading]   = useState(false);
+  const [faceMsg, setFaceMsg]           = useState(null);
+  const [openConflicts, setOpenConflicts] = useState(0);
+  const isAdmin = me?.role === "admin";
+  const faceBtn = { background: "rgba(0,229,255,0.15)", color: "#00e5ff", border: "1px solid rgba(0,229,255,0.3)", borderRadius: "8px", padding: "7px 12px", cursor: "pointer", fontSize: "12px", fontWeight: 600, fontFamily: "inherit" };
+
+  const loadOpenCount = () =>
+    api.get("/face-conflicts/summary").then(r => setOpenConflicts(r.data.open)).catch(() => {});
+
+  const loadConflicts = async () => {
+    setFaceLoading(true);
+    try {
+      const r = await api.get(`/face-conflicts/?status=${faceStatus}`);
+      setConflicts(r.data);
+    } catch { setConflicts([]); }
+    finally { setFaceLoading(false); }
+  };
+
+  const conflictAction = async (id, action, okMsg) => {
+    try {
+      await api.post(`/face-conflicts/${id}/${action}`);
+      setFaceMsg({ ok: true, text: okMsg });
+    } catch (err) {
+      setFaceMsg({ ok: false, text: err.response?.data?.detail || "Thao tác thất bại" });
+    }
+    loadConflicts(); loadOpenCount();
+  };
+
+  const removeFace = async (emp) => {
+    if (!window.confirm(`Xóa khuôn mặt đã đăng ký của ${emp.full_name} (${emp.employee_code})? Nhân viên này sẽ phải đăng ký lại.`)) return;
+    try {
+      await api.delete(`/employees/${emp.id}/face`);
+      setFaceMsg({ ok: true, text: `Đã xóa khuôn mặt của ${emp.full_name}` });
+    } catch (err) {
+      setFaceMsg({ ok: false, text: err.response?.data?.detail || "Xóa thất bại" });
+    }
+    loadConflicts(); loadOpenCount();
+  };
+
+  // ── Thiết bị được phép nhận diện ────────────────────────────────────────────
+  const [devices, setDevices]         = useState([]);
+  const [restriction, setRestriction] = useState(false);
+  const [devLoading, setDevLoading]   = useState(false);
+  const [devMsg, setDevMsg]           = useState(null);
+  const [newDevName, setNewDevName]   = useState("");
+  const [codeDevice, setCodeDevice]   = useState(null);   // thiết bị vừa được cấp mã → hiện mã lớn
+
+  const loadDevices = async (silent = false) => {
+    if (!silent) setDevLoading(true);
+    try {
+      const r = await api.get("/devices/");
+      setDevices(r.data.devices);
+      setRestriction(r.data.restriction);
+      // Cập nhật khung mã: nếu thiết bị đã ghép nối xong hoặc mã hết hạn thì ẩn
+      setCodeDevice(cur => {
+        if (!cur) return cur;
+        const d = r.data.devices.find(x => x.id === cur.id);
+        return d && d.pairing_code ? d : null;
+      });
+    } catch { /* giữ dữ liệu cũ */ }
+    finally { setDevLoading(false); }
+  };
+
+  const devCall = async (fn, okMsg) => {
+    try {
+      const r = await fn();
+      if (okMsg) setDevMsg({ ok: true, text: okMsg });
+      await loadDevices(true);
+      return r;
+    } catch (err) {
+      setDevMsg({ ok: false, text: err.response?.data?.detail || "Thao tác thất bại" });
+    }
+  };
+
+  const createDevice = async () => {
+    const name = newDevName.trim();
+    if (!name) { setDevMsg({ ok: false, text: "Vui lòng nhập tên thiết bị" }); return; }
+    const r = await devCall(() => api.post("/devices/", { name }));
+    if (r) { setNewDevName(""); setCodeDevice(r.data); setDevMsg(null); }
+  };
+
+  const issueCode = async (d) => {
+    const r = await devCall(() => api.post(`/devices/${d.id}/pairing-code`));
+    if (r) { setCodeDevice(r.data); setDevMsg(null); }
+  };
+
+  const toggleDevice = (d) => devCall(
+    () => api.patch(`/devices/${d.id}`, { is_active: !d.is_active }),
+    d.is_active ? `Đã tắt thiết bị "${d.name}"` : `Đã bật thiết bị "${d.name}"`);
+
+  const renameDevice = (d) => {
+    const name = window.prompt("Tên thiết bị:", d.name);
+    if (name && name.trim() && name.trim() !== d.name) devCall(() => api.patch(`/devices/${d.id}`, { name: name.trim() }), "Đã đổi tên");
+  };
+
+  const removeDevice = (d) => {
+    if (!window.confirm(`Xóa thiết bị "${d.name}"? Thiết bị này sẽ không nhận diện được nữa.`)) return;
+    devCall(() => api.delete(`/devices/${d.id}`), "Đã xóa thiết bị");
+  };
+
+  const toggleRestriction = async () => {
+    const next = !restriction;
+    const paired = devices.filter(d => d.paired && d.is_active).length;
+    if (next && paired === 0 &&
+        !window.confirm("Chưa có thiết bị nào được ghép nối. Nếu bật, mọi thiết bị (kể cả máy điểm danh hiện tại) sẽ bị chặn cho đến khi ghép nối bằng mã. Vẫn bật?")) return;
+    await devCall(() => api.put("/configs/device_restriction", { value: next ? "true" : "false" }),
+      next ? "Đã bật giới hạn: chỉ thiết bị được cấp phép mới nhận diện" : "Đã tắt giới hạn: mọi thiết bị đều nhận diện được");
+  };
+
+  useEffect(() => {
+    if (tab !== "devices") return;
+    loadDevices();
+    const t = setInterval(() => loadDevices(true), 15000);   // cập nhật trạng thái online / ghép nối xong
+    return () => clearInterval(t);
+  }, [tab]);
+
+  useEffect(() => { loadOpenCount(); }, []);
+  useEffect(() => { if (tab === "faces") loadConflicts(); }, [tab, faceStatus]);
+
   const handleCreateUser = async () => {
     if (!newUser.username || !newUser.email || !newUser.password)
       return notifyAcct("Vui lòng điền đầy đủ!", false);
@@ -154,9 +277,21 @@ export default function Admin() {
 
   // Nhóm configs
   const timeConfigs = configs.filter(c =>
-    ["late_hour", "late_minute", "work_start", "work_end"].includes(c.key)
+    ["late_hour", "late_minute", "work_start", "work_end",
+     "lunch_start", "lunch_end", "early_leave_grace", "missing_checkout_credit",
+     "ot_min_minutes", "ot_max_minutes"].includes(c.key)
   );
-  const aiConfigs = configs.filter(c => c.key === "face_threshold");
+
+  // 1 công = bao nhiêu phút (giờ làm chuẩn − nghỉ trưa) — hiển thị ở phần xem trước
+  const cfgVal = (k) => configs.find(c => c.key === k)?.value;
+  const toMin  = (v) => { const [h, m] = String(v || "").split(":").map(Number); return h * 60 + m; };
+  const standardMinutes = (() => {
+    const s = toMin(cfgVal("work_start")), e = toMin(cfgVal("work_end"));
+    const ls = toMin(cfgVal("lunch_start")), le = toMin(cfgVal("lunch_end"));
+    const v = e - s - Math.max(0, Math.min(e, le) - Math.max(s, ls));
+    return Number.isFinite(v) && v > 0 ? v : null;
+  })();
+  const aiConfigs = configs.filter(c => ["face_match_threshold", "face_threshold", "face_conflict_min_hits"].includes(c.key));
 
   return (
     <div style={styles.page}>
@@ -166,6 +301,8 @@ export default function Admin() {
       <div style={styles.tabs}>
         {[
           ["attendance", "📋 Lịch sử điểm danh"],
+          ["faces",      `👥 Trùng khuôn mặt${openConflicts ? ` (${openConflicts})` : ""}`],
+          ["devices",    "💻 Thiết bị"],
           ["config",     "⚙️ Cấu hình hệ thống"],
           ["accounts",   "👤 Tài khoản"],
           ["info",       "ℹ️ Thông tin"],
@@ -190,15 +327,15 @@ export default function Admin() {
             <table style={styles.table}>
               <thead>
                 <tr>
-                  {["#", "Nhân viên", "Mã NV", "Phòng ban", "Giờ vào", "Giờ ra", "Trạng thái", "Độ chính xác", ""].map(h => (
+                  {["#", "Nhân viên", "Mã NV", "Phòng ban", "Giờ vào", "Giờ ra", "Trễ", "Về sớm", "Tăng ca", "Công", "Trạng thái", "Độ chính xác", ""].map(h => (
                     <th key={h} style={styles.th}>{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {loading && <tr><td colSpan={9} style={styles.tdCenter}>Đang tải...</td></tr>}
+                {loading && <tr><td colSpan={13} style={styles.tdCenter}>Đang tải...</td></tr>}
                 {!loading && records.length === 0 && (
-                  <tr><td colSpan={9} style={styles.tdCenter}>Không có dữ liệu ngày {dateFilter}</td></tr>
+                  <tr><td colSpan={13} style={styles.tdCenter}>Không có dữ liệu ngày {dateFilter}</td></tr>
                 )}
                 {records.map((r, i) => (
                   <tr key={r.id} style={styles.tr}>
@@ -208,6 +345,19 @@ export default function Admin() {
                     <td style={styles.td}>{r.employee?.department || "—"}</td>
                     <td style={styles.td}>{r.check_in  ? new Date(r.check_in ).toLocaleTimeString("vi-VN") : "—"}</td>
                     <td style={styles.td}>{r.check_out ? new Date(r.check_out).toLocaleTimeString("vi-VN") : "—"}</td>
+                    <td style={{ ...styles.td, color: r.late_minutes > 0 ? "#ffd600" : undefined }}>
+                      {r.late_minutes > 0 ? fmtMin(r.late_minutes) : "—"}
+                    </td>
+                    <td style={{ ...styles.td, color: r.early_minutes > 0 ? "#ff5c5c" : undefined }}>
+                      {r.early_minutes > 0 ? fmtMin(r.early_minutes) : "—"}
+                    </td>
+                    <td style={{ ...styles.td, color: r.overtime_minutes > 0 ? "#00e5ff" : undefined }}>
+                      {r.overtime_minutes > 0 ? fmtMin(r.overtime_minutes) : "—"}
+                    </td>
+                    <td style={{ ...styles.td, color: "#00e5ff", fontWeight: 600 }}
+                        title={r.missing_checkout ? "Quên check-out — công tính theo cấu hình" : undefined}>
+                      {r.in_progress ? "Đang làm" : <>{fmtCredit(r.work_credit)}{r.missing_checkout ? " ⚠" : ""}</>}
+                    </td>
                     <td style={styles.td}>
                       <span style={{ ...styles.badge, ...badgeColor(r.status) }}>{r.status}</span>
                     </td>
@@ -225,6 +375,206 @@ export default function Admin() {
         </div>
       )}
 
+      {/* ── Tab: Trùng khuôn mặt ── */}
+      {tab === "faces" && (
+        <div>
+          <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "13px", lineHeight: 1.6, margin: "0 0 16px" }}>
+            Khi quét điểm danh mà khuôn mặt khớp với từ 2 nhân viên trở lên, hệ thống không chấm công mà ghi nhận tại đây.
+            Nếu cùng một nhóm bị trùng nhiều lần, các nhân viên liên quan sẽ được yêu cầu đăng ký lại khuôn mặt
+            (số lần cấu hình ở tab Cấu hình). Nhóm tự đóng khi tất cả đã đăng ký lại.
+          </p>
+          <div style={styles.toolBar}>
+            <label style={styles.filterLabel}>Trạng thái:</label>
+            <select value={faceStatus} onChange={e => setFaceStatus(e.target.value)} style={styles.dateInput}>
+              <option value="open">Đang trùng</option>
+              <option value="resolved">Đã xử lý</option>
+              <option value="dismissed">Đã bỏ qua</option>
+              <option value="all">Tất cả</option>
+            </select>
+            <span style={styles.count}>{conflicts.length} nhóm</span>
+          </div>
+          {faceMsg && (
+            <div style={{ marginBottom: "12px", padding: "10px 14px", borderRadius: "10px", fontSize: "13px",
+              background: faceMsg.ok ? "rgba(0,255,136,0.08)" : "rgba(255,92,92,0.08)",
+              border: `1px solid ${faceMsg.ok ? "rgba(0,255,136,0.3)" : "rgba(255,92,92,0.3)"}`,
+              color: faceMsg.ok ? "#00ff88" : "#ff5c5c" }}>
+              {faceMsg.text}
+            </div>
+          )}
+          <div style={styles.tableWrap}>
+            <table style={styles.table}>
+              <thead>
+                <tr>
+                  {["Nhân viên bị trùng", "Độ giống", "Số lần", "Lần cuối", "Trạng thái", isAdmin ? "Xử lý" : ""].map(h => (
+                    <th key={h} style={styles.th}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {faceLoading && <tr><td colSpan={6} style={styles.tdCenter}>Đang tải...</td></tr>}
+                {!faceLoading && conflicts.length === 0 && (
+                  <tr><td colSpan={6} style={styles.tdCenter}>Không có nhóm nào {faceStatus === "open" ? "đang trùng khuôn mặt 🎉" : ""}</td></tr>
+                )}
+                {conflicts.map(c => (
+                  <tr key={c.id} style={styles.tr}>
+                    <td style={styles.td}>
+                      {c.employees.map(e => (
+                        <div key={e.id} style={{ display: "flex", alignItems: "center", gap: "8px", margin: "3px 0", flexWrap: "wrap" }}>
+                          <span>{e.full_name}</span>
+                          <code style={{ color: "#00e5ff" }}>{e.employee_code}</code>
+                          {e.face_reregister_required && <span style={{ ...styles.badge, background: "rgba(255,92,92,0.15)", color: "#ff5c5c" }}>Cần đăng ký lại</span>}
+                          {!e.has_face && <span style={{ ...styles.badge, background: "rgba(255,214,0,0.15)", color: "#ffd600" }}>Chưa có mặt</span>}
+                          {isAdmin && c.status === "open" && e.has_face && (
+                            <button onClick={() => removeFace(e)} title="Xóa khuôn mặt đã đăng ký của người này"
+                              style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "6px", color: "rgba(255,255,255,0.6)", fontSize: "11px", padding: "2px 8px", cursor: "pointer", fontFamily: "inherit" }}>
+                              Xóa mặt
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </td>
+                    <td style={styles.td}>{c.best_confidence ? (c.best_confidence * 100).toFixed(1) + "%" : "—"}</td>
+                    <td style={styles.td}>{c.hit_count}</td>
+                    <td style={styles.td}>{c.last_seen ? new Date(c.last_seen).toLocaleString("vi-VN") : "—"}</td>
+                    <td style={styles.td}>
+                      <span style={{ ...styles.badge, ...(c.status === "open"
+                        ? { background: "rgba(255,92,92,0.15)", color: "#ff5c5c" }
+                        : c.status === "resolved" ? { background: "rgba(0,255,136,0.15)", color: "#00ff88" }
+                        : { background: "rgba(255,255,255,0.08)", color: "rgba(255,255,255,0.5)" }) }}>
+                        {c.status === "open" ? "Đang trùng" : c.status === "resolved" ? "Đã xử lý" : "Đã bỏ qua"}
+                      </span>
+                      {c.resolved_note && <div style={{ color: "rgba(255,255,255,0.35)", fontSize: "11px", marginTop: "4px" }}>{c.resolved_note}</div>}
+                    </td>
+                    <td style={styles.td}>
+                      {isAdmin && c.status === "open" && (
+                        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                          <button style={faceBtn} onClick={() => conflictAction(c.id, "request-reregister", "Đã yêu cầu các nhân viên đăng ký lại khuôn mặt")}>
+                            Yêu cầu đăng ký lại
+                          </button>
+                          <button style={{ ...faceBtn, background: "rgba(255,255,255,0.06)", color: "rgba(255,255,255,0.6)", borderColor: "rgba(255,255,255,0.15)" }}
+                            onClick={() => window.confirm("Bỏ qua nhóm này? Hệ thống sẽ không yêu cầu đăng ký lại nữa (quét trùng vẫn không chấm công được).") && conflictAction(c.id, "dismiss", "Đã bỏ qua")}>
+                            Bỏ qua
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ── Tab: Thiết bị được phép nhận diện ── */}
+      {tab === "devices" && (
+        <div>
+          <p style={{ color: "rgba(255,255,255,0.45)", fontSize: "13px", lineHeight: 1.6, margin: "0 0 16px" }}>
+            Khi bật giới hạn, chỉ thiết bị đã được cấp phép mới nhận diện khuôn mặt được. Tạo thiết bị → nhận mã ghép nối
+            (hiệu lực 10 phút) → mở trang điểm danh trên thiết bị đó và nhập mã. Mỗi thiết bị giữ một khóa riêng trong trình duyệt
+            nên không phụ thuộc địa chỉ IP / mạng.
+          </p>
+
+          {/* Công tắc giới hạn */}
+          <div style={{ ...styles.previewBox, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", flexWrap: "wrap", marginBottom: "16px" }}>
+            <div>
+              <div style={{ fontWeight: 700, marginBottom: "4px" }}>
+                Giới hạn thiết bị nhận diện:{" "}
+                <span style={{ color: restriction ? "#00ff88" : "#ffd600" }}>{restriction ? "ĐANG BẬT" : "ĐANG TẮT"}</span>
+              </div>
+              <div style={{ color: "rgba(255,255,255,0.45)", fontSize: "13px" }}>
+                {restriction ? "Thiết bị chưa ghép nối sẽ thấy màn hình nhập mã và không điểm danh được."
+                             : "Mọi thiết bị mở trang điểm danh đều nhận diện được."}
+              </div>
+            </div>
+            {isAdmin && (
+              <button onClick={toggleRestriction} style={{ ...faceBtn, padding: "10px 18px", fontSize: "13px",
+                ...(restriction ? { background: "rgba(255,92,92,0.12)", color: "#ff5c5c", borderColor: "rgba(255,92,92,0.35)" } : {}) }}>
+                {restriction ? "Tắt giới hạn" : "Bật giới hạn"}
+              </button>
+            )}
+          </div>
+
+          {devMsg && (
+            <div style={{ marginBottom: "12px", padding: "10px 14px", borderRadius: "10px", fontSize: "13px",
+              background: devMsg.ok ? "rgba(0,255,136,0.08)" : "rgba(255,92,92,0.08)",
+              border: `1px solid ${devMsg.ok ? "rgba(0,255,136,0.3)" : "rgba(255,92,92,0.3)"}`,
+              color: devMsg.ok ? "#00ff88" : "#ff5c5c" }}>{devMsg.text}</div>
+          )}
+
+          {/* Mã ghép nối vừa cấp */}
+          {codeDevice && codeDevice.pairing_code && (
+            <div style={{ background: "rgba(0,229,255,0.07)", border: "1px solid rgba(0,229,255,0.35)", borderRadius: "14px", padding: "18px 20px", marginBottom: "16px", textAlign: "center" }}>
+              <div style={{ color: "rgba(255,255,255,0.6)", fontSize: "13px" }}>Mã ghép nối cho <strong style={{ color: "#fff" }}>{codeDevice.name}</strong></div>
+              <div style={{ fontSize: "36px", fontWeight: 700, letterSpacing: "10px", color: "#00e5ff", margin: "8px 0", fontFamily: "monospace" }}>
+                {codeDevice.pairing_code}
+              </div>
+              <div style={{ color: "rgba(255,255,255,0.45)", fontSize: "12px" }}>
+                Nhập mã này ở trang điểm danh trên thiết bị. Hết hạn lúc {new Date(codeDevice.pairing_expires).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })}; dùng được 1 lần.
+              </div>
+            </div>
+          )}
+
+          {isAdmin && (
+            <div style={{ ...styles.toolBar, marginBottom: "12px" }}>
+              <input value={newDevName} onChange={e => setNewDevName(e.target.value)} onKeyDown={e => e.key === "Enter" && createDevice()}
+                placeholder="Tên thiết bị, VD: Máy kiosk sảnh tầng 1" maxLength={100}
+                style={{ ...styles.dateInput, minWidth: "280px", flex: "1 1 280px" }} />
+              <button onClick={createDevice} style={{ ...faceBtn, padding: "10px 16px", fontSize: "13px" }}>＋ Thêm thiết bị</button>
+              <span style={styles.count}>{devices.length} thiết bị</span>
+            </div>
+          )}
+
+          <div style={styles.tableWrap}>
+            <table style={styles.table}>
+              <thead>
+                <tr>{["Thiết bị", "Trạng thái", "Hoạt động gần nhất", "Ghép nối lúc", isAdmin ? "Thao tác" : ""].map(h => <th key={h} style={styles.th}>{h}</th>)}</tr>
+              </thead>
+              <tbody>
+                {devLoading && <tr><td colSpan={5} style={styles.tdCenter}>Đang tải...</td></tr>}
+                {!devLoading && devices.length === 0 && (
+                  <tr><td colSpan={5} style={styles.tdCenter}>Chưa có thiết bị nào. Thêm thiết bị để cấp mã ghép nối.</td></tr>
+                )}
+                {devices.map(d => {
+                  const st = { paired:   { t: "Đã ghép nối",  c: "#00ff88", bg: "rgba(0,255,136,0.15)" },
+                               pending:  { t: "Chờ ghép nối", c: "#00e5ff", bg: "rgba(0,229,255,0.15)" },
+                               unpaired: { t: "Chưa ghép nối", c: "#ffd600", bg: "rgba(255,214,0,0.15)" },
+                               disabled: { t: "Đã tắt",       c: "rgba(255,255,255,0.5)", bg: "rgba(255,255,255,0.08)" } }[d.status];
+                  return (
+                    <tr key={d.id} style={styles.tr}>
+                      <td style={styles.td}>
+                        <span style={{ display: "inline-block", width: "8px", height: "8px", borderRadius: "50%", marginRight: "8px",
+                          background: d.online ? "#00ff88" : "rgba(255,255,255,0.2)" }} title={d.online ? "Đang online" : "Offline"} />
+                        {d.name}
+                      </td>
+                      <td style={styles.td}>
+                        <span style={{ ...styles.badge, background: st.bg, color: st.c }}>{st.t}</span>
+                        {d.pairing_code && <code style={{ marginLeft: "8px", color: "#00e5ff", letterSpacing: "2px" }}>{d.pairing_code}</code>}
+                      </td>
+                      <td style={styles.td}>
+                        {d.last_seen ? new Date(d.last_seen).toLocaleString("vi-VN") : "—"}
+                        {d.last_ip && <div style={{ color: "rgba(255,255,255,0.35)", fontSize: "11px" }}>{d.last_ip}</div>}
+                      </td>
+                      <td style={styles.td}>{d.paired_at ? new Date(d.paired_at).toLocaleString("vi-VN") : "—"}</td>
+                      <td style={styles.td}>
+                        {isAdmin && (
+                          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                            {d.is_active && <button style={faceBtn} onClick={() => issueCode(d)}>{d.paired ? "Ghép nối lại" : "Cấp mã"}</button>}
+                            <button style={{ ...faceBtn, background: "rgba(255,255,255,0.06)", color: "rgba(255,255,255,0.6)", borderColor: "rgba(255,255,255,0.15)" }} onClick={() => toggleDevice(d)}>{d.is_active ? "Tắt" : "Bật"}</button>
+                            <button style={{ ...faceBtn, background: "rgba(255,255,255,0.06)", color: "rgba(255,255,255,0.6)", borderColor: "rgba(255,255,255,0.15)" }} onClick={() => renameDevice(d)}>Đổi tên</button>
+                            <button style={{ ...faceBtn, background: "rgba(255,92,92,0.1)", color: "#ff5c5c", borderColor: "rgba(255,92,92,0.3)" }} onClick={() => removeDevice(d)}>Xóa</button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* ── Tab: Cấu hình ── */}
       {tab === "config" && (
         <div style={styles.configPage}>
@@ -235,18 +585,18 @@ export default function Admin() {
               <span style={styles.sectionIcon}>⏰</span>
               <div>
                 <div style={styles.sectionTitle}>Quy tắc giờ giấc</div>
-                <div style={styles.sectionDesc}>Cấu hình giờ bắt đầu, kết thúc và mốc đi trễ</div>
+                <div style={styles.sectionDesc}>Giờ làm, nghỉ trưa, mốc đi trễ, về sớm và cách tính công</div>
               </div>
             </div>
 
             <div style={styles.configGrid}>
               {/* Giờ bắt đầu & Giờ kết thúc làm việc */}
-              {["work_start", "work_end"].map(key => {
+              {["work_start", "work_end", "lunch_start", "lunch_end"].map(key => {
                 const c = timeConfigs.find(x => x.key === key);
                 return c ? <ConfigField key={c.key} config={c} onChange={handleConfigChange} onSave={handleSaveConfig} saving={saving} /> : null;
               })}
               {/* Mốc đi trễ: Giờ trễ + Phút trễ cạnh nhau */}
-              {["late_hour", "late_minute"].map(key => {
+              {["late_hour", "late_minute", "early_leave_grace", "missing_checkout_credit", "ot_min_minutes", "ot_max_minutes"].map(key => {
                 const c = timeConfigs.find(x => x.key === key);
                 return c ? <ConfigField key={c.key} config={c} onChange={handleConfigChange} onSave={handleSaveConfig} saving={saving} /> : null;
               })}
@@ -265,6 +615,16 @@ export default function Admin() {
                 <span style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px" }}>
                   {" "}sẽ bị đánh dấu <span style={{ color: "#ffd600" }}>ĐI TRỄ</span>
                 </span>
+                <div style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px", marginTop: "8px" }}>
+                  📌 Số phút trễ tính từ <b style={{ color: "#ffd600" }}>{cfgVal("work_start")}</b>;
+                  về trước <b style={{ color: "#ff5c5c" }}>{cfgVal("work_end")}</b> bị tính về sớm.
+                  {standardMinutes && <> 1 công = <b style={{ color: "#00e5ff" }}>{fmtMin(standardMinutes)}</b> làm việc.</>}
+                </div>
+                <div style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px", marginTop: "8px" }}>
+                  ⏱ Ở lại quá <b style={{ color: "#00e5ff" }}>{cfgVal("work_end")}</b> từ{" "}
+                  <b style={{ color: "#00e5ff" }}>{cfgVal("ot_min_minutes") ?? 30} phút</b> thì tính tăng ca (từ giờ tan ca, tối đa{" "}
+                  {fmtMin(Number(cfgVal("ot_max_minutes") ?? 240))}/ngày). Tăng ca không cộng vào công.
+                </div>
               </div>
             )}
           </div>
@@ -293,33 +653,11 @@ export default function Admin() {
 
             <div style={styles.previewBox}>
               <span style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px" }}>
-                📌 Ngưỡng càng cao → nhận diện càng chặt. Khuyên dùng:{" "}
+                📌 Ngưỡng càng cao → nhận diện càng chặt (ít nhầm người, nhưng dễ báo "chưa khớp" hơn). Bộ học sâu khuyên dùng:{" "}
               </span>
-              <span style={{ color: "#00e5ff", fontWeight: 700 }}>0.70 – 0.80</span>
-            </div>
-          </div>
-
-          {/* Bảo mật */}
-          <div style={styles.configSection}>
-            <div style={styles.sectionHeader}>
-              <span style={styles.sectionIcon}>🔒</span>
-              <div>
-                <div style={styles.sectionTitle}>Bảo mật điểm danh</div>
-                <div style={styles.sectionDesc}>Giới hạn IP được phép gọi API điểm danh</div>
-              </div>
-            </div>
-            <div style={styles.configGrid}>
-              {configs.filter(c => c.key === "allowed_ips").map(c => (
-                <ConfigField key={c.key} config={c} onChange={handleConfigChange} onSave={handleSaveConfig} saving={saving} />
-              ))}
-            </div>
-            <div style={styles.previewBox}>
+              <span style={{ color: "#00e5ff", fontWeight: 700 }}>0.40 – 0.55</span>
               <span style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px" }}>
-                📌 Để trống = không giới hạn. Ví dụ:{" "}
-              </span>
-              <span style={{ color: "#00e5ff", fontWeight: 700, fontSize: "13px" }}>192.168.1.0/24</span>
-              <span style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px" }}>
-                {" "}hoặc nhiều IP cách nhau bằng dấu phẩy
+                {" "}(mặc định 0.45). Bộ LBP cũ chỉ áp dụng cho nhân viên chưa đăng ký lại: 0.70 – 0.80.
               </span>
             </div>
           </div>
@@ -541,20 +879,30 @@ export default function Admin() {
 
 // ── Component field cấu hình ──────────────────────────────────────────────────
 function ConfigField({ config, onChange, onSave, saving }) {
-  const isNumber = ["late_hour", "late_minute"].includes(config.key);
-  const isFloat  = config.key === "face_threshold";
-  const isTime   = ["work_start", "work_end"].includes(config.key);
+  const isTime = ["work_start", "work_end", "lunch_start", "lunch_end"].includes(config.key);
+  // Các cấu hình dạng số: giới hạn min / max / bước nhảy
+  const num = {
+    late_hour:               { min: 0,   max: 23,  step: 1 },
+    late_minute:             { min: 0,   max: 59,  step: 1 },
+    early_leave_grace:       { min: 0,   max: 240, step: 1 },
+    face_threshold:          { min: 0.1, max: 1,   step: 0.05 },
+    face_conflict_min_hits:  { min: 1,   max: 20,  step: 1 },
+    face_match_threshold:    { min: 0.3, max: 0.8, step: 0.01 },
+    missing_checkout_credit: { min: 0,   max: 1,   step: 0.25 },
+    ot_min_minutes:          { min: 0,   max: 720, step: 5 },
+    ot_max_minutes:          { min: 0,   max: 720, step: 15 },
+  }[config.key];
 
   return (
     <div style={fieldStyles.wrap}>
       <label style={fieldStyles.label}>{config.label}</label>
       <div style={fieldStyles.row}>
         <input
-          type={isTime ? "time" : isNumber || isFloat ? "number" : "text"}
+          type={isTime ? "time" : num ? "number" : "text"}
           value={config.value}
-          step={isFloat ? "0.05" : isNumber ? "1" : undefined}
-          min={isFloat ? "0.1" : isNumber ? "0" : undefined}
-          max={isFloat ? "1.0" : config.key === "late_hour" ? "23" : config.key === "late_minute" ? "59" : undefined}
+          step={num?.step}
+          min={num?.min}
+          max={num?.max}
           onChange={e => onChange(config.key, e.target.value)}
           style={fieldStyles.input}
         />

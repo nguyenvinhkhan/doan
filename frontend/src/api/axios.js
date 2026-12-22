@@ -56,4 +56,11 @@ export const publicApi = axios.create({
   timeout: 20000, // 20s cho face-checkin
 });
 
+// Gửi kèm token thiết bị (có sau khi ghép nối ở trang điểm danh) để backend kiểm tra thiết bị được phép
+publicApi.interceptors.request.use((config) => {
+  const token = localStorage.getItem("device_token");
+  if (token) config.headers["X-Device-Token"] = token;
+  return config;
+});
+
 export default api;

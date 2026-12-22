@@ -9,6 +9,7 @@ import RegisterFace from "./pages/RegisterFace";
 import Admin from "./pages/Admin";
 import EmployeeLogin from "./pages/EmployeeLogin";
 import RegisterFacePage from "./pages/RegisterFacePage";
+import MyAttendance from "./pages/MyAttendance";
 
 function Layout({ children }) {
   return (
@@ -42,6 +43,7 @@ export default function App() {
 
           {/* Trang nhân viên - đăng nhập riêng bằng localStorage */}
           <Route path="/employee-login"         element={<EmployeeLogin />} />
+          <Route path="/my-attendance"          element={<MyAttendance />} />
           <Route path="/register-face-employee" element={<RegisterFacePage />} />
 
           {/* Trang quản trị - cần đăng nhập admin/viewer */}

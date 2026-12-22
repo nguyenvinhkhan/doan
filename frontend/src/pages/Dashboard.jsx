@@ -1,5 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, Fragment } from "react";
 import api from "../api/axios";
+import { fmtMin, fmtCredit } from "../utils/format";
 import {
   AreaChart, Area, BarChart, Bar,
   XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
@@ -13,6 +14,13 @@ export default function Dashboard() {
   const [exporting, setExporting] = useState(false);
   const [exportMonth, setExportMonth] = useState(new Date().getMonth() + 1);
   const [exportYear, setExportYear]   = useState(new Date().getFullYear());
+  const [faceAlert, setFaceAlert] = useState(null);
+  const [tsMonth, setTsMonth]     = useState(new Date().getMonth() + 1);
+  const [tsYear, setTsYear]       = useState(new Date().getFullYear());
+  const [timesheet, setTimesheet] = useState(null);
+  const [tsLoading, setTsLoading] = useState(false);
+  const [openEmp, setOpenEmp]     = useState(null);
+  const [openDays, setOpenDays]   = useState([]);
 
   const handleExport = async () => {
     setExporting(true);
@@ -51,6 +59,36 @@ export default function Dashboard() {
     return () => clearInterval(pollTimer);
   }, []);
 
+  // ── Cảnh báo trùng khuôn mặt ───────────────────────────────────────────────
+  useEffect(() => {
+    api.get("/face-conflicts/summary").then(r => setFaceAlert(r.data)).catch(() => {});
+  }, []);
+
+  // ── Bảng công tháng ─────────────────────────────────────────────────────────
+  useEffect(() => {
+    let cancelled = false;
+    setTsLoading(true);
+    setOpenEmp(null);
+    api.get(`/attendance/stats/monthly?month=${tsMonth}&year=${tsYear}`)
+      .then(r => { if (!cancelled) setTimesheet(r.data); })
+      .catch(() => { if (!cancelled) setTimesheet(null); })
+      .finally(() => { if (!cancelled) setTsLoading(false); });
+    return () => { cancelled = true; };
+  }, [tsMonth, tsYear]);
+
+  // Bấm vào 1 nhân viên → xem chi tiết từng ngày
+  const toggleEmployee = async (id) => {
+    if (openEmp === id) { setOpenEmp(null); return; }
+    setOpenEmp(id);
+    setOpenDays([]);
+    try {
+      const r = await api.get(`/attendance/stats/monthly?month=${tsMonth}&year=${tsYear}&employee_id=${id}`);
+      setOpenDays(r.data.employees?.[0]?.days || []);
+    } catch {
+      setOpenDays([]);
+    }
+  };
+
   if (loading) return <Loader />;
 
   const cards = [
@@ -86,6 +124,28 @@ export default function Dashboard() {
           </button>
         </div>
       </div>
+
+      {/* Cảnh báo: có nhân viên bị nhận diện trùng khuôn mặt */}
+      {faceAlert?.open > 0 && (
+        <a href="/admin?tab=faces" style={styles.faceAlert}>
+          <span style={{ fontSize: "18px" }}>👥</span>
+          <span>
+            <strong>{faceAlert.open} nhóm nhân viên bị nhận diện trùng khuôn mặt</strong>
+            {" "}— {faceAlert.employees_pending} người đang được yêu cầu đăng ký lại. Bấm để xử lý →
+          </span>
+        </a>
+      )}
+
+      {/* Thông báo: nhân viên còn dùng dữ liệu khuôn mặt bản cũ */}
+      {faceAlert?.upgrade_pending > 0 && (
+        <a href="/employees" style={{ ...styles.faceAlert, background: "rgba(0,229,255,0.07)", borderColor: "rgba(0,229,255,0.3)", color: "#7fefff" }}>
+          <span style={{ fontSize: "18px" }}>🔄</span>
+          <span>
+            <strong>{faceAlert.upgrade_pending} nhân viên cần đăng ký lại khuôn mặt</strong>
+            {" "}để dùng bộ nhận diện mới chính xác hơn. Trong lúc chờ họ vẫn chấm công được bằng dữ liệu cũ.
+          </span>
+        </a>
+      )}
 
       {/* Stat cards */}
       <div style={styles.cards}>
@@ -175,6 +235,107 @@ export default function Dashboard() {
           </tbody>
         </table>
       </div>
+
+      {/* Bảng công tháng */}
+      <div style={{ ...styles.tableBox, marginTop: "28px" }}>
+        <div style={styles.tsHeader}>
+          <div>
+            <h3 style={{ ...styles.chartTitle, margin: 0 }}>Bảng công tháng</h3>
+            {timesheet?.rules && (
+              <p style={styles.tsRule}>
+                Ca {timesheet.rules.work_start}–{timesheet.rules.work_end}, nghỉ trưa {timesheet.rules.lunch_start}–{timesheet.rules.lunch_end}
+                {" "}• 1 công = {fmtMin(timesheet.rules.standard_minutes)} • trễ tính từ {timesheet.rules.work_start}, đánh dấu trễ từ {timesheet.rules.late_from}
+                {" "}• tăng ca khi ở lại quá {timesheet.rules.work_end} từ {timesheet.rules.ot_min} phút
+              </p>
+            )}
+          </div>
+          <div style={styles.tsControls}>
+            <select style={styles.exportSelect} value={tsMonth} onChange={e => setTsMonth(Number(e.target.value))}>
+              {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
+                <option key={m} value={m}>Tháng {m}</option>
+              ))}
+            </select>
+            <select style={styles.exportSelect} value={tsYear} onChange={e => setTsYear(Number(e.target.value))}>
+              {[2024, 2025, 2026, 2027].map(y => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <table style={styles.table}>
+          <thead>
+            <tr>
+              {["Nhân viên", "Đúng giờ", "Trễ", "Vắng", "Về sớm", "Quên check-out", "Phút trễ", "Phút về sớm", "Giờ làm", "Tăng ca", "Tổng công"].map((h, i) => (
+                <th key={h} style={{ ...styles.th, textAlign: i === 0 ? "left" : "right" }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {tsLoading && (
+              <tr><td colSpan={11} style={{ ...styles.td, textAlign: "center", color: "#555" }}>Đang tải...</td></tr>
+            )}
+            {!tsLoading && (!timesheet || timesheet.employees.length === 0) && (
+              <tr><td colSpan={11} style={{ ...styles.td, textAlign: "center", color: "#555" }}>Chưa có dữ liệu tháng {tsMonth}/{tsYear}</td></tr>
+            )}
+            {!tsLoading && timesheet?.employees.map(e => (
+              <Fragment key={e.employee_id}>
+                <tr style={{ ...styles.tr, cursor: "pointer" }} onClick={() => toggleEmployee(e.employee_id)} title="Bấm để xem chi tiết từng ngày">
+                  <td style={styles.td}>
+                    {openEmp === e.employee_id ? "▾" : "▸"} {e.full_name}
+                    <span style={styles.tsCode}> {e.employee_code}</span>
+                  </td>
+                  <td style={{ ...styles.td, ...styles.num, color: "#00ff88" }}>{e.days_on_time}</td>
+                  <td style={{ ...styles.td, ...styles.num, color: e.days_late ? "#ffd600" : undefined }}>{e.days_late}</td>
+                  <td style={{ ...styles.td, ...styles.num, color: e.days_absent ? "#ff5c5c" : undefined }}>{e.days_absent}</td>
+                  <td style={{ ...styles.td, ...styles.num, color: e.days_early_leave ? "#ff5c5c" : undefined }}>{e.days_early_leave}</td>
+                  <td style={{ ...styles.td, ...styles.num, color: e.days_missing_checkout ? "#ffd600" : undefined }}>{e.days_missing_checkout}</td>
+                  <td style={{ ...styles.td, ...styles.num }}>{e.total_late_minutes}</td>
+                  <td style={{ ...styles.td, ...styles.num }}>{e.total_early_minutes}</td>
+                  <td style={{ ...styles.td, ...styles.num }}>{e.total_work_hours} h</td>
+                  <td style={{ ...styles.td, ...styles.num, color: e.total_overtime_minutes ? "#00e5ff" : undefined }}>{e.total_overtime_hours} h</td>
+                  <td style={{ ...styles.td, ...styles.num, color: "#00e5ff", fontWeight: 700 }}>{fmtCredit(e.total_credit)}</td>
+                </tr>
+                {openEmp === e.employee_id && (
+                  <tr>
+                    <td colSpan={11} style={styles.tsDetailCell}>
+                      <table style={styles.table}>
+                        <thead>
+                          <tr>
+                            {["Ngày", "Vào", "Ra", "Trễ", "Về sớm", "Giờ làm", "Tăng ca", "Công", "Ghi chú"].map(h => (
+                              <th key={h} style={styles.th}>{h}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {openDays.length === 0 && (
+                            <tr><td colSpan={9} style={{ ...styles.td, color: "#555" }}>Không có bản ghi</td></tr>
+                          )}
+                          {openDays.map(d => (
+                            <tr key={d.date} style={styles.tr}>
+                              <td style={styles.td}>{d.date}</td>
+                              <td style={styles.td}>{d.check_in || "—"}</td>
+                              <td style={styles.td}>{d.missing_checkout ? "—" : d.check_out || "—"}</td>
+                              <td style={{ ...styles.td, color: d.late_minutes ? "#ffd600" : undefined }}>{d.late_minutes ? fmtMin(d.late_minutes) : "—"}</td>
+                              <td style={{ ...styles.td, color: d.early_minutes ? "#ff5c5c" : undefined }}>{d.early_minutes ? fmtMin(d.early_minutes) : "—"}</td>
+                              <td style={styles.td}>{d.work_minutes == null || d.status === "absent" ? "—" : fmtMin(d.work_minutes)}</td>
+                              <td style={{ ...styles.td, color: d.overtime_minutes ? "#00e5ff" : undefined }}>{d.overtime_minutes ? fmtMin(d.overtime_minutes) : "—"}</td>
+                              <td style={{ ...styles.td, color: "#00e5ff", fontWeight: 600 }}>{fmtCredit(d.work_credit)}</td>
+                              <td style={{ ...styles.td, color: "rgba(255,255,255,0.45)" }}>
+                                {d.status === "absent" ? "Vắng" : d.in_progress ? "Đang làm" : d.missing_checkout ? "Quên check-out — tính công theo cấu hình" : ""}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -224,4 +385,12 @@ const styles = {
   tr: { borderTop: "1px solid rgba(255,255,255,0.05)" },
   td: { color: "rgba(255,255,255,0.8)", fontSize: "14px", padding: "10px 12px" },
   badge: { padding: "3px 10px", borderRadius: "20px", fontSize: "12px", fontWeight: 600 },
+  faceAlert: { display: "flex", alignItems: "center", gap: "12px", background: "rgba(255,92,92,0.08)", border: "1px solid rgba(255,92,92,0.35)", borderRadius: "12px", padding: "12px 16px", marginBottom: "20px", color: "#ff8a8a", fontSize: "14px", textDecoration: "none" },
+  // Bảng công tháng
+  tsHeader: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px", flexWrap: "wrap", marginBottom: "16px" },
+  tsRule: { color: "rgba(255,255,255,0.35)", fontSize: "12px", margin: "6px 0 0" },
+  tsControls: { display: "flex", gap: "8px" },
+  tsCode: { color: "rgba(255,255,255,0.35)", fontSize: "12px" },
+  tsDetailCell: { background: "rgba(255,255,255,0.025)", padding: "4px 12px 12px 36px" },
+  num: { textAlign: "right", fontVariantNumeric: "tabular-nums" },
 };

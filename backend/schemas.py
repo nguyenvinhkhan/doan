@@ -63,6 +63,8 @@ class EmployeeOut(BaseModel):
     created_at: datetime
     face_encoding: Optional[str] = None   # dùng để check has_face ở frontend
     has_face: Optional[bool] = False      # True nếu đã đăng ký khuôn mặt
+    face_reregister_required: bool = False  # True nếu khuôn mặt bị trùng / cần nâng cấp → đăng ký lại
+    face_reregister_reason: Optional[str] = None   # "duplicate" | "upgrade"
 
     class Config:
         from_attributes = True
@@ -85,6 +87,14 @@ class AttendanceOut(BaseModel):
     confidence: Optional[float]
     note: Optional[str]
     employee: Optional[EmployeeOut]
+    # Số liệu tính từ check_in/check_out + cấu hình giờ làm (không lưu DB)
+    late_minutes: int = 0                    # số phút đi trễ
+    early_minutes: int = 0                   # số phút về sớm
+    work_minutes: Optional[int] = None       # số phút làm việc tính công
+    work_credit: Optional[float] = None      # công trong ngày (0..1), None nếu đang làm
+    overtime_minutes: int = 0                # số phút tăng ca
+    in_progress: bool = False                # đã check-in, chưa check-out (hôm nay)
+    missing_checkout: bool = False           # quên check-out
     class Config:
         from_attributes = True
 
@@ -92,6 +102,9 @@ class AttendanceCreate(BaseModel):
     employee_id: int
     status: Optional[str] = "present"
     note: Optional[str] = None
+
+class DevicePairRequest(BaseModel):
+    code: str
 
 class FaceCheckIn(BaseModel):
     image_base64: str   # base64 encoded image from webcam

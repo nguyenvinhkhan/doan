@@ -46,6 +46,12 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Người dùng không tồn tại")
     return user
 
+def require_staff(current_user: models.User = Depends(get_current_user)):
+    """Admin hoặc viewer. Tài khoản nhân viên (role=employee) chỉ được xem dữ liệu của chính mình."""
+    if current_user.role not in ("admin", "viewer"):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xem dữ liệu này")
+    return current_user
+
 def require_admin(current_user: models.User = Depends(get_current_user)):
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Chỉ admin mới có quyền này")

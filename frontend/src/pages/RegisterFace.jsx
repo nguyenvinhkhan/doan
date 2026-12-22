@@ -82,7 +82,7 @@ export default function RegisterFace() {
     if (!videoRef.current.videoWidth) return;
     setCapturing(true);
     const canvas = canvasRef.current;
-    const MAX_SIZE = 640;
+    const MAX_SIZE = 960;
     const vw = videoRef.current.videoWidth;
     const vh = videoRef.current.videoHeight;
     const scale = Math.min(1, MAX_SIZE / Math.max(vw, vh));
@@ -107,7 +107,7 @@ export default function RegisterFace() {
 
   const handleSave = async () => {
     if (!selected) { setStatus({ type: "error", msg: "⚠️ Vui lòng chọn nhân viên trước" }); return; }
-    if (photos.length === 0) { setStatus({ type: "error", msg: "⚠️ Vui lòng chụp ít nhất 1 ảnh" }); return; }
+    if (photos.length < 3) { setStatus({ type: "error", msg: "⚠️ Vui lòng chụp ít nhất 3 ảnh (khuyên dùng 5) để nhận diện chính xác" }); return; }
     setSaving(true);
     setStatus({ type: "info", msg: "⏳ Đang xử lý... Render free tier có thể mất 20–40 giây, vui lòng đợi." });
     try {
@@ -167,7 +167,7 @@ export default function RegisterFace() {
               <option value="">-- Chọn nhân viên --</option>
               {employees.map(e => (
                 <option key={e.id} value={e.id}>
-                  [{e.employee_code}] {e.full_name}{e.has_face ? " ✓" : ""}
+                  [{e.employee_code}] {e.full_name}{e.face_reregister_required ? (e.face_reregister_reason === "upgrade" ? " ⚠ nên đăng ký lại (nâng cấp nhận diện)" : " ⚠ trùng mặt — cần đăng ký lại") : e.has_face ? " ✓" : ""}
                 </option>
               ))}
             </select>
@@ -179,8 +179,8 @@ export default function RegisterFace() {
                   <div style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px" }}>
                     {selectedEmp.employee_code} • {selectedEmp.department || "Chưa có phòng ban"}
                   </div>
-                  <div style={{ color: selectedEmp.has_face ? "#00ff88" : "#ffd600", fontSize: "12px", marginTop: "4px" }}>
-                    {selectedEmp.has_face ? "✓ Đã đăng ký — có thể đăng ký lại" : "⚠ Chưa đăng ký khuôn mặt"}
+                  <div style={{ color: selectedEmp.face_reregister_required ? "#ff5c5c" : selectedEmp.has_face ? "#00ff88" : "#ffd600", fontSize: "12px", marginTop: "4px" }}>
+                    {selectedEmp.face_reregister_required ? (selectedEmp.face_reregister_reason === "upgrade" ? "⚠ Đang dùng dữ liệu khuôn mặt bản cũ — nên đăng ký lại để nhận diện chính xác hơn" : "⚠ Khuôn mặt bị nhận diện trùng — cần đăng ký lại") : selectedEmp.has_face ? "✓ Đã đăng ký — có thể đăng ký lại" : "⚠ Chưa đăng ký khuôn mặt"}
                   </div>
                 </div>
               </div>

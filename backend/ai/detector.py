@@ -1,5 +1,13 @@
 """
-FaceAttend AI — LBP nâng cấp toàn diện
+FaceAttend AI
+
+Có 2 bộ nhận diện chạy song song để nâng cấp không gián đoạn:
+  • HỌC SÂU (ai/deep.py: SCRFD + ArcFace, vector 512 chiều) — dùng cho nhân viên đăng ký bản mới.
+    Chính xác hơn rất nhiều: xem README mục "Độ chính xác nhận diện".
+  • LBP (mô tả bên dưới, vector 1475 chiều) — chỉ còn để nhân viên đã đăng ký bằng bản cũ vẫn chấm công
+    được cho tới khi họ đăng ký lại. Khi không còn nhân viên nào dùng LBP, nhánh này tự không chạy.
+
+— LBP nâng cấp toàn diện (bản cũ)
 Encoding: 1475 chiều (Uniform LBP 5×5 grid × 59 bins)
 Threshold: 0.68
 Cải tiến:
@@ -21,12 +29,14 @@ from PIL import Image, ImageOps
 from typing import Optional, Tuple
 import cv2
 import threading
+from . import deep as _deep
 
 _CASCADE_FRONTAL = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 _CASCADE_ALT     = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml")
 _CASCADE_PROFILE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
 
 THRESHOLD   = 0.68
+DUP_MARGIN  = 0.02     # 2+ nhân viên cùng đạt ngưỡng và chênh nhau < mức này → trùng khuôn mặt
 BLUR_THRESH = 50.0
 MIN_FACE_PX = 60
 N_BINS      = 59
@@ -240,8 +250,121 @@ def _weighted_score(known_vecs: list, unknown_vec: np.ndarray) -> float:
     return round(float(np.dot(top5, weights) / total_w), 4) if total_w > 0 else 0.0
 
 # ── Match ─────────────────────────────────────────────────────────────────────
+DEEP_DIM        = _deep.EMBED_DIM
+LEGACY_BLOCK    = 0.30    # mặt giống 1 nhân viên đã đăng ký bản mới tới mức này → không thử lại bằng LBP
+_DEEP_QUALITY   = ("NO_FACE", "FACE_TOO_SMALL", "MULTIPLE_FACES", "NOT_FRONTAL", "BLURRY")
+
+
+def _known_vectors(employees: list) -> list:
+    """[(employee, [vector, ...])] — lấy từ cache RAM nếu có, không thì đọc từ DB."""
+    with _cache_lock:
+        snapshot = dict(_cache) if len(_cache) > 0 else None
+    out = []
+    if snapshot is not None:
+        emp_map = {emp.id: emp for emp in employees}
+        for emp_id, vecs in snapshot.items():
+            emp = emp_map.get(emp_id)
+            if emp is not None and vecs:
+                out.append((emp, vecs))
+        return out
+    for emp in employees:
+        try:
+            stored = json.loads(emp.face_encoding)
+            vecs = [np.array(e, dtype=np.float32) for e in stored] \
+                if isinstance(stored[0], list) else [np.array(stored, dtype=np.float32)]
+            out.append((emp, vecs))
+        except Exception:
+            continue
+    return out
+
+
+def encoding_engine(encoding_json) -> Optional[str]:
+    """'deep' (512 chiều) | 'legacy' (LBP) | None nếu chưa đăng ký / dữ liệu hỏng."""
+    try:
+        stored = json.loads(encoding_json)
+        first = stored[0] if isinstance(stored[0], list) else stored
+        return "deep" if len(first) == DEEP_DIM else "legacy"
+    except Exception:
+        return None
+
+
+def _match_deep(deep_known: list, bgr: np.ndarray, threshold: float) -> dict:
+    """So khớp bằng mô hình học sâu với các nhân viên đã đăng ký bản mới."""
+    r = _deep.analyze(bgr)
+    if not r["ok"]:
+        return {"matched": False, "employee": None, "confidence": 0.0,
+                "error_code": r["code"], "error_msg": r["msg"], "engine": "deep"}
+    probe = r["embedding"]
+    scores = sorted(((emp, _deep.score(vecs, probe)) for emp, vecs in deep_known), key=lambda x: x[1], reverse=True)
+    best_emp, best = scores[0]
+    second = scores[1][1] if len(scores) > 1 else 0.0
+    margin = best - second
+    print(f"[AI-deep] best={best:.3f} second={second:.3f} margin={margin:.3f} thr={threshold:.2f} "
+          f"yaw={r['quality']['yaw']:.2f} sharp={r['quality']['sharpness']:.0f}")
+
+    if best >= threshold and (len(scores) == 1 or margin >= _deep.MATCH_MARGIN):
+        return {"matched": True, "employee": best_emp, "confidence": round(best, 4),
+                "error_code": None, "error_msg": None, "engine": "deep", "quality": r["quality"]}
+
+    dup = [(e, s) for e, s in scores if s >= threshold and best - s < _deep.DUP_MARGIN]
+    if len(dup) >= 2:
+        return {"matched": False, "employee": None, "confidence": round(best, 4), "engine": "deep",
+                "error_code": "DUPLICATE_FACE",
+                "error_msg": "Khuôn mặt khớp với nhiều nhân viên nên không thể xác định danh tính.",
+                "candidates": [{"employee": e, "confidence": round(s, 4)} for e, s in dup]}
+    if best >= threshold:
+        code, msg = "AMBIGUOUS", f"Khuôn mặt chưa rõ ràng ({best*100:.0f}%). Nhìn thẳng và thử lại."
+    elif best >= threshold * 0.8:
+        code, msg = "LOW_CONFIDENCE", f"Gần khớp ({best*100:.0f}%) nhưng chưa đủ tin cậy. Nhìn thẳng, đủ sáng và thử lại."
+    else:
+        code, msg = "NOT_REGISTERED", "Khuôn mặt chưa đăng ký hoặc quá khác biệt. Liên hệ quản trị viên."
+    return {"matched": False, "employee": None, "confidence": round(best, 4),
+            "error_code": code, "error_msg": msg, "engine": "deep"}
+
+
 def unified_face_match(employees: list, unknown_image_base64: str,
-                       threshold: float = THRESHOLD) -> dict:
+                       threshold: float = THRESHOLD, deep_threshold: Optional[float] = None) -> dict:
+    """
+    Nhận diện 1 ảnh với danh sách nhân viên.
+      threshold       : ngưỡng cho bộ LBP cũ (config face_threshold)
+      deep_threshold  : ngưỡng cosine cho bộ học sâu (config face_match_threshold)
+    """
+    deep_thr = _deep.MATCH_THRESHOLD if deep_threshold is None else deep_threshold
+    known = _known_vectors(employees)
+    if not known:
+        return {"matched": False, "employee": None, "confidence": 0.0,
+                "error_code": "NO_EMPLOYEE", "error_msg": "Chưa có nhân viên nào đăng ký."}
+
+    deep_known   = [(e, v) for e, v in known if v[0].shape[0] == DEEP_DIM]
+    legacy_known = [(e, v) for e, v in known if v[0].shape[0] != DEEP_DIM]
+
+    deep_res = None
+    if deep_known and _deep.available():
+        try:
+            bgr = _base64_to_bgr(unknown_image_base64)
+        except Exception:
+            return {"matched": False, "employee": None, "confidence": 0.0,
+                    "error_code": "NO_FACE", "error_msg": "Ảnh không hợp lệ."}
+        deep_res = _match_deep(deep_known, bgr, deep_thr)
+        if deep_res["matched"] or deep_res["error_code"] == "DUPLICATE_FACE":
+            return deep_res
+        # Không còn nhân viên bản cũ, hoặc mặt này giống 1 người đã đăng ký bản mới → kết luận luôn
+        if not legacy_known or deep_res["confidence"] >= LEGACY_BLOCK:
+            return deep_res
+
+    if legacy_known:
+        res = _match_legacy(legacy_known, unknown_image_base64, threshold)
+        if res["matched"] or res.get("error_code") == "DUPLICATE_FACE":
+            return res
+        # Lỗi chất lượng của bộ học sâu (mờ, nhiều người, quá nhỏ...) chính xác hơn lỗi của LBP
+        if deep_res is not None and deep_res["error_code"] in _DEEP_QUALITY:
+            return deep_res
+        return res
+    return deep_res
+
+
+def _match_legacy(legacy_known: list, unknown_image_base64: str, threshold: float) -> dict:
+    """Bộ nhận diện LBP cũ — chỉ cho nhân viên chưa đăng ký lại."""
     unknown_enc = get_face_encoding(unknown_image_base64)
     if unknown_enc is None:
         return {"matched": False, "employee": None, "confidence": 0.0,
@@ -249,34 +372,7 @@ def unified_face_match(employees: list, unknown_image_base64: str,
                 "error_msg": "Không phát hiện khuôn mặt. Nhìn thẳng vào camera và đảm bảo đủ ánh sáng."}
 
     unknown_vec = np.array(unknown_enc, dtype=np.float32)
-    scores = []
-
-    with _cache_lock:
-        use_cache = len(_cache) > 0
-
-    if use_cache:
-        with _cache_lock:
-            cache_snapshot = dict(_cache)
-        emp_map = {emp.id: emp for emp in employees}
-        for emp_id, known_vecs in cache_snapshot.items():
-            emp = emp_map.get(emp_id)
-            if emp is None:
-                continue
-            scores.append((emp, _weighted_score(known_vecs, unknown_vec)))
-    else:
-        for emp in employees:
-            try:
-                stored = json.loads(emp.face_encoding)
-                known_vecs = [np.array(e, dtype=np.float32) for e in stored] \
-                    if isinstance(stored[0], list) else [np.array(stored, dtype=np.float32)]
-                score = _weighted_score(known_vecs, unknown_vec)
-            except Exception:
-                score = 0.0
-            scores.append((emp, score))
-
-    if not scores:
-        return {"matched": False, "employee": None, "confidence": 0.0,
-                "error_code": "NO_EMPLOYEE", "error_msg": "Chưa có nhân viên nào đăng ký."}
+    scores = [(emp, _weighted_score(vecs, unknown_vec)) for emp, vecs in legacy_known]
 
     scores.sort(key=lambda x: x[1], reverse=True)
     best_emp, best_sim = scores[0]
@@ -284,9 +380,17 @@ def unified_face_match(employees: list, unknown_image_base64: str,
     margin = best_sim - second_sim
     is_match = best_sim >= threshold and (len(scores) == 1 or margin >= 0.02)
 
-    print(f"[AI] best={best_sim:.3f} second={second_sim:.3f} margin={margin:.3f} cache={'yes' if use_cache else 'no'}")
+    print(f"[AI-lbp] best={best_sim:.3f} second={second_sim:.3f} margin={margin:.3f}")
 
     if not is_match:
+        # ── Trùng khuôn mặt: từ 2 nhân viên trở lên cùng đạt ngưỡng và gần như bằng điểm ──
+        dup = [(e, s) for e, s in scores if s >= threshold and best_sim - s < DUP_MARGIN]
+        if len(dup) >= 2:
+            return {"matched": False, "employee": None, "confidence": round(best_sim, 4),
+                    "error_code": "DUPLICATE_FACE",
+                    "error_msg": "Khuôn mặt khớp với nhiều nhân viên nên không thể xác định danh tính.",
+                    "candidates": [{"employee": e, "confidence": round(s, 4)} for e, s in dup]}
+
         if best_sim >= threshold and margin < 0.03:
             code, msg = "AMBIGUOUS", f"Khuôn mặt không rõ ràng ({best_sim*100:.0f}%). Nhìn thẳng và chụp lại."
         elif best_sim >= threshold * 0.85:
@@ -300,6 +404,82 @@ def unified_face_match(employees: list, unknown_image_base64: str,
 
     return {"matched": True, "employee": best_emp, "confidence": round(best_sim, 4),
             "error_code": None, "error_msg": None}
+
+MIN_REG_PHOTOS    = 3      # số ảnh đạt chất lượng tối thiểu để đăng ký
+REG_SAME_PERSON   = 0.25   # ảnh có điểm trung bình với các ảnh còn lại thấp hơn mức này → không cùng 1 người
+
+
+def deep_available() -> bool:
+    return _deep.available()
+
+
+def register_encodings_deep(images_base64: list) -> dict:
+    """
+    Mã hóa ảnh đăng ký bằng mô hình học sâu, kiểm tra từng ảnh:
+      - phát hiện mặt, đủ lớn, nhìn thẳng, không mờ, chỉ 1 người trong khung
+      - các ảnh phải cùng 1 người (loại ảnh lọt người khác vào khung)
+    Trả về {"encodings": [list 512 số], "rejected": [{"index", "code", "msg"}], "total": n}
+    """
+    good, rejected = [], []
+    for idx, img_b64 in enumerate(images_base64):
+        try:
+            bgr = _base64_to_bgr(img_b64)
+        except Exception:
+            rejected.append({"index": idx + 1, "code": "BAD_IMAGE", "msg": "Ảnh không hợp lệ"}); continue
+        r = _deep.analyze(bgr)
+        if r["ok"]:
+            good.append((idx + 1, r["embedding"]))
+        else:
+            rejected.append({"index": idx + 1, "code": r["code"], "msg": r["msg"]})
+
+    # Loại ảnh không cùng người với phần còn lại (lặp lại: bỏ ảnh lệch nhất mỗi vòng)
+    while len(good) >= 3:
+        mat = np.stack([v for _, v in good])
+        sims = mat @ mat.T
+        mean_other = (sims.sum(axis=1) - 1.0) / (len(good) - 1)
+        worst = int(np.argmin(mean_other))
+        if mean_other[worst] >= REG_SAME_PERSON:
+            break
+        rejected.append({"index": good[worst][0], "code": "DIFFERENT_PERSON",
+                         "msg": "Ảnh không giống các ảnh còn lại (có thể có người khác trong khung)"})
+        good.pop(worst)
+
+    return {"encodings": [np.round(v, 5).tolist() for _, v in good],
+            "rejected": sorted(rejected, key=lambda x: x["index"]), "total": len(images_base64)}
+
+
+def find_similar_employees(new_encodings: list, employees: list, exclude_id: int,
+                           threshold: float = THRESHOLD) -> list:
+    """
+    Dùng lúc đăng ký khuôn mặt: tìm nhân viên KHÁC đã có khuôn mặt quá giống bộ encoding mới
+    (điểm trung bình >= threshold) → đăng ký xong sẽ bị nhận diện trùng khi chấm công.
+    Trả về [(employee, score)] sắp xếp giảm dần theo điểm.
+    """
+    new_vecs = [np.array(e, dtype=np.float32) for e in new_encodings]
+    if not new_vecs:
+        return []
+    is_deep = new_vecs[0].shape[0] == DEEP_DIM
+    found = []
+    for emp in employees:
+        if emp.id == exclude_id or not emp.face_encoding:
+            continue
+        try:
+            stored = json.loads(emp.face_encoding)
+            known_vecs = [np.array(e, dtype=np.float32) for e in stored] \
+                if isinstance(stored[0], list) else [np.array(stored, dtype=np.float32)]
+        except Exception:
+            continue
+        if known_vecs[0].shape != new_vecs[0].shape:
+            continue            # khác loại mã hóa (nhân viên bản cũ) → chưa so sánh được
+        if is_deep:
+            score = float(np.mean([_deep.score(known_vecs, v) for v in new_vecs]))
+        else:
+            score = float(np.mean([_weighted_score(known_vecs, v) for v in new_vecs]))
+        if score >= threshold:
+            found.append((emp, round(score, 4)))
+    found.sort(key=lambda x: x[1], reverse=True)
+    return found
+
 
 def compare_faces(known_encoding_json: str, unknown_image_base64: str,
                   threshold: float = THRESHOLD) -> Tuple[bool, float]:

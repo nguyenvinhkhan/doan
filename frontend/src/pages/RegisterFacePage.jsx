@@ -95,7 +95,7 @@ export default function RegisterFacePage() {
     if (!videoRef.current.videoWidth) return; // video chưa load xong
     setCapturing(true);
     const canvas = canvasRef.current;
-    const MAX_SIZE = 640;
+    const MAX_SIZE = 960;
     const vw = videoRef.current.videoWidth;
     const vh = videoRef.current.videoHeight;
     const scale = Math.min(1, MAX_SIZE / Math.max(vw, vh));
@@ -133,7 +133,7 @@ export default function RegisterFacePage() {
       const count = res.data?.encodings_count || photos.length;
       setDone(true);
       stopCamera();
-      setStatus({ type: "success", msg: `🎉 Đăng ký thành công! Đã lưu ${count} encoding. Đang chuyển trang...` });
+      setStatus({ type: "success", msg: `🎉 Đăng ký thành công! Đã lưu ${count} encoding.${res.data?.reregistered ? " Yêu cầu đăng ký lại đã được gỡ." : ""} Đang chuyển trang...` });
       setTimeout(() => navigate("/checkin"), 3000);
     } catch (err) {
       const detail = err.response?.data?.detail;
@@ -209,6 +209,9 @@ export default function RegisterFacePage() {
           </div>
         </div>
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <button onClick={() => navigate("/my-attendance")} style={S.btnYellow}>
+            📅 Lịch sử chấm công
+          </button>
           <button onClick={() => { setShowPwd(p => !p); setPwdStatus(null); }} style={S.btnYellow}>
             🔑 Đổi mật khẩu
           </button>
@@ -234,8 +237,29 @@ export default function RegisterFacePage() {
           </div>
         ) : (
           <>
+            {/* ── Khuôn mặt bị nhận diện trùng nhân viên khác ── */}
+            {employee?.face_reregister_required && (
+              <div style={{ ...S.bannerUpgrade, background: "rgba(255,92,92,0.1)", borderColor: "rgba(255,92,92,0.4)", color: "#ff8a8a" }}>
+                <span style={{ fontSize: "18px" }}>⚠️</span>
+                <span>
+                  {employee.face_reregister_reason === "upgrade" ? (
+                    <>
+                      <strong>Hệ thống đã nâng cấp bộ nhận diện khuôn mặt chính xác hơn.</strong>{" "}
+                      Hãy đăng ký lại (khoảng 1 phút). Trong lúc chưa đăng ký lại, bạn vẫn chấm công được nhưng độ chính xác thấp hơn.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Khuôn mặt của bạn bị nhận diện trùng với nhân viên khác.</strong>{" "}
+                      Hãy đăng ký lại: nhìn thẳng, đủ sáng, bỏ khẩu trang / kính và thay đổi góc mặt nhẹ giữa các ảnh.
+                      Nếu hệ thống vẫn báo trùng, hãy liên hệ quản trị viên.
+                    </>
+                  )}
+                </span>
+              </div>
+            )}
+
             {/* ── Banner nhắc đăng ký lại nếu đã có encoding cũ ── */}
-            {employee?.has_face && (
+            {employee?.has_face && !employee?.face_reregister_required && (
               <div style={S.bannerUpgrade}>
                 <span style={{ fontSize: "18px" }}>🔄</span>
                 <span>
@@ -249,8 +273,8 @@ export default function RegisterFacePage() {
             {employee && (
               <div style={S.statusFace}>
                 <span style={{ color: "rgba(255,255,255,0.4)", fontSize: "13px" }}>Trạng thái:</span>
-                <span style={{ color: employee.has_face ? "#00ff88" : "#ffd600", fontWeight: 700, fontSize: "13px" }}>
-                  {employee.has_face ? "✅ Đã đăng ký" : "⚠️ Chưa đăng ký"}
+                <span style={{ color: employee.face_reregister_required ? "#ff5c5c" : employee.has_face ? "#00ff88" : "#ffd600", fontWeight: 700, fontSize: "13px" }}>
+                  {employee.face_reregister_required ? (employee.face_reregister_reason === "upgrade" ? "⚠️ Nên đăng ký lại (nâng cấp)" : "⚠️ Cần đăng ký lại (bị trùng)") : employee.has_face ? "✅ Đã đăng ký" : "⚠️ Chưa đăng ký"}
                 </span>
               </div>
             )}

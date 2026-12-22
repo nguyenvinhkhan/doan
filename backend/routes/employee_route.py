@@ -5,7 +5,10 @@ from typing import List, Optional
 from database import get_db
 from schemas import EmployeeCreate, EmployeeUpdate, EmployeeOut
 from auth import get_current_user, require_admin, hash_password
-from ai.detector import get_face_encoding, get_face_encodings_multi, cache_update, cache_delete
+from ai.detector import (get_face_encoding, get_face_encodings_multi, cache_update, cache_delete,
+                         find_similar_employees, deep_available, register_encodings_deep, MIN_REG_PHOTOS)
+from routes.config_route import get_config
+import face_conflict
 import models
 import json
 
@@ -40,6 +43,8 @@ def get_my_profile(
         "department": emp.department,
         "position": emp.position,
         "has_face": emp.has_face,
+        "face_reregister_required": bool(emp.face_reregister_required),
+        "face_reregister_reason": emp.face_reregister_reason,
     }
 
 
@@ -145,6 +150,9 @@ def delete_employee(
     emp = db.query(models.Employee).filter(models.Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Không tìm thấy nhân viên")
+    # Nhân viên bị xóa → các xung đột trùng khuôn mặt có họ không còn ý nghĩa
+    face_conflict.close_for_employee(db, employee_id, f"Nhân viên {emp.employee_code} đã bị xóa")
+    cache_delete(employee_id)
     # Xóa theo đúng thứ tự để tránh foreign key violation:
     # 1. Attendance (tham chiếu employee)
     db.query(models.Attendance).filter(
@@ -193,28 +201,103 @@ def register_face(
         prefix = img[:30] if img else "EMPTY"
         print(f"[DEBUG] Ảnh {i+1}: len={len(img)}, prefix={prefix}")
 
-    encodings = get_face_encodings_multi(images)
-    found = len(encodings) if encodings else 0
-    print(f"[DEBUG] Encodings tìm được: {found} / {len(images)} ảnh")
-    if not encodings:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "NO_FACE_DETECTED",
-                "msg": f"Không phát hiện khuôn mặt trong {len(images)} ảnh. Đảm bảo: khuôn mặt rõ, đủ sáng, không đeo khẩu trang, nhìn thẳng vào camera.",
-            }
-        )
+    use_deep = deep_available()
+    rejected = []
+    if use_deep:
+        # Mô hình học sâu: kiểm tra chất lượng từng ảnh, cần tối thiểu MIN_REG_PHOTOS ảnh đạt
+        reg = register_encodings_deep(images)
+        encodings, rejected = reg["encodings"], reg["rejected"]
+        print(f"[DEBUG] Ảnh đạt: {len(encodings)} / {len(images)} | loại: {[(r['index'], r['code']) for r in rejected]}")
+        if len(encodings) < MIN_REG_PHOTOS:
+            only_no_face = not encodings and rejected and all(r["code"] == "NO_FACE" for r in rejected)
+            by_reason = {}
+            for r in rejected:
+                by_reason.setdefault(r["msg"], []).append(str(r["index"]))
+            reasons = "; ".join(f"ảnh {', '.join(ix)}: {msg}" for msg, ix in by_reason.items())
+            raise HTTPException(status_code=422, detail={
+                "code": "NO_FACE_DETECTED" if only_no_face else "NOT_ENOUGH_GOOD_PHOTOS",
+                "msg": (f"Không phát hiện khuôn mặt trong {len(images)} ảnh. Đảm bảo: khuôn mặt rõ, đủ sáng, không đeo khẩu trang, nhìn thẳng vào camera."
+                        if only_no_face else
+                        f"Chỉ {len(encodings)}/{len(images)} ảnh đạt chất lượng, cần ít nhất {MIN_REG_PHOTOS}. "
+                        f"{reasons.capitalize()}."),
+                "rejected": rejected,
+            })
+    else:
+        encodings = get_face_encodings_multi(images)
+        found = len(encodings) if encodings else 0
+        print(f"[DEBUG] Encodings tìm được: {found} / {len(images)} ảnh")
+        if not encodings:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "NO_FACE_DETECTED",
+                    "msg": f"Không phát hiện khuôn mặt trong {len(images)} ảnh. Đảm bảo: khuôn mặt rõ, đủ sáng, không đeo khẩu trang, nhìn thẳng vào camera.",
+                }
+            )
+
+    # ── Kiểm tra trùng: khuôn mặt mới không được quá giống nhân viên khác ──────
+    # (nếu không, khi chấm công sẽ bị nhận diện trùng và không xác định được danh tính)
+    threshold = float(get_config(db, "face_match_threshold" if use_deep else "face_threshold"))
+    others = db.query(models.Employee).filter(
+        models.Employee.is_active == True,
+        models.Employee.face_encoding.isnot(None),
+        models.Employee.id != emp.id,
+    ).all()
+    similar = find_similar_employees(encodings, others, emp.id, threshold)
+    if similar:
+        is_admin = current_user.role == "admin"
+        if is_admin:
+            names = ", ".join(f"{e.employee_code} - {e.full_name} ({s*100:.0f}%)" for e, s in similar)
+            msg = (f"Khuôn mặt này quá giống nhân viên khác: {names}. "
+                   "Không thể đăng ký vì sẽ bị nhận diện trùng khi chấm công.")
+        else:
+            msg = ("Khuôn mặt vừa chụp quá giống một nhân viên khác trong hệ thống nên không thể xác định danh tính. "
+                   "Hãy chụp lại (nhìn thẳng, đủ sáng, bỏ khẩu trang/kính) hoặc liên hệ quản trị viên.")
+        detail = {"code": "FACE_DUPLICATE", "msg": msg}
+        if is_admin:   # tên người trùng chỉ hiển thị cho admin
+            detail["similar"] = [{"id": e.id, "employee_code": e.employee_code, "full_name": e.full_name,
+                                  "confidence": s} for e, s in similar]
+        raise HTTPException(status_code=409, detail=detail)
 
     # Lưu list of encodings (định dạng mới, tương thích ngược)
+    was_required = bool(emp.face_reregister_required)
     emp.face_encoding = json.dumps(encodings)
     cache_update(emp.id, emp.face_encoding)
     db.add(emp)
     db.commit()
     db.refresh(emp)
+    # Gỡ yêu cầu đăng ký lại, tự đóng các xung đột không còn ai bị yêu cầu
+    closed = face_conflict.on_face_registered(db, emp.id)
     print(f"[OK] Đã lưu {len(encodings)} encoding cho {emp.full_name}")
     return {
         "message": "Đăng ký khuôn mặt thành công",
         "employee_id": employee_id,
         "encodings_count": len(encodings),
         "total_images": len(images),
+        "reregistered": was_required,
+        "conflicts_closed": len(closed),
+        "engine": "deep" if use_deep else "legacy",
+        "rejected": rejected,
     }
+
+
+@router.delete("/{employee_id}/face")
+def delete_face(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    _=Depends(require_admin),
+):
+    """
+    Xóa khuôn mặt đã đăng ký của 1 nhân viên (admin).
+    Dùng khi 2 nhân viên bị trùng khuôn mặt do 1 người đăng ký sai: xóa mặt người đăng ký sai
+    để người còn lại không bị chặn khi đăng ký lại. Nhân viên bị xóa mặt phải đăng ký lại.
+    """
+    emp = db.query(models.Employee).filter(models.Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="Không tìm thấy nhân viên")
+    emp.face_encoding = None
+    db.commit()
+    cache_delete(employee_id)
+    closed = face_conflict.close_for_employee(
+        db, employee_id, f"Đã xóa khuôn mặt của {emp.employee_code}", keep_flag=True)
+    return {"message": "Đã xóa khuôn mặt", "conflicts_closed": len(closed)}

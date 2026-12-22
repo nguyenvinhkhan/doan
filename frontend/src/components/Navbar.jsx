@@ -23,7 +23,7 @@ export default function Navbar() {
 
       {/* Link tới trang điểm danh công khai */}
       <a href="/checkin" target="_blank" rel="noreferrer" style={styles.publicLink}>
-        📷 Mở trang checkin ↗
+        📷 Mở trang điểm danh ↗
       </a>
 
       <div style={styles.links}>

@@ -13,7 +13,10 @@ VN_TZ = timezone(timedelta(hours=7))
 from database import get_db
 from ai.detector import unified_face_match
 from routes.config_route import get_config
-from schemas import FaceCheckIn
+from attendance_calc import load_rules, calc_day, is_late, fmt_hhmm
+from face_conflict import report_duplicate
+import device_auth
+from schemas import FaceCheckIn, DevicePairRequest
 from websocket import notify_attendance
 import models
 
@@ -61,32 +64,33 @@ def _check_employee_cooldown(emp_id: int):
         _emp_cooldown[emp_id] = now
 
 
-# ── IP Whitelist ──────────────────────────────────────────────────────────────
-def _check_ip_whitelist(ip: str, db):
-    """Kiểm tra IP có trong whitelist không. Nếu whitelist rỗng thì cho phép tất cả."""
-    raw = get_config(db, "allowed_ips")
-    if not raw or not raw.strip():
-        return
-    import ipaddress
-    allowed = [x.strip() for x in raw.split(",") if x.strip()]
-    try:
-        client = ipaddress.ip_address(ip)
-        for entry in allowed:
-            try:
-                if client in ipaddress.ip_network(entry, strict=False):
-                    return
-            except ValueError:
-                if ip == entry:
-                    return
-    except ValueError:
-        pass
-    raise HTTPException(status_code=403, detail={
-        "code": "IP_NOT_ALLOWED",
-        "msg":  f"Thiết bị không được phép điểm danh từ mạng này ({ip}).",
-    })
-
-
 # ── Endpoints ─────────────────────────────────────────────────────────────────
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+@router.get("/device-status")
+def device_status(request: Request, db: Session = Depends(get_db)):
+    """
+    Trang điểm danh gọi khi mở để biết thiết bị có được phép nhận diện không.
+    restricted: hệ thống đang bật giới hạn thiết bị; allowed: thiết bị này được phép.
+    """
+    restricted = device_auth.restriction_enabled(db)
+    device = device_auth.find_device(db, device_auth.token_from_request(request)) if restricted else None
+    return {
+        "restricted": restricted,
+        "allowed": (not restricted) or device is not None,
+        "name": device.name if device else None,
+    }
+
+
+@router.post("/devices/pair")
+def pair_device(payload: DevicePairRequest, request: Request, db: Session = Depends(get_db)):
+    """Thiết bị nhập mã ghép nối do admin cấp → nhận token để lưu trong trình duyệt."""
+    device, token = device_auth.pair_device(db, payload.code, _client_ip(request))
+    return {"token": token, "name": device.name}
+
 
 @router.post("/face-checkin")
 async def public_face_checkin(
@@ -96,10 +100,10 @@ async def public_face_checkin(
 ):
     """Điểm danh công khai — không cần token."""
 
-    # Rate limit + IP whitelist
-    client_ip = request.client.host if request.client else "unknown"
+    # Rate limit + giới hạn thiết bị được phép nhận diện
+    client_ip = _client_ip(request)
     _check_rate_limit(client_ip)
-    _check_ip_whitelist(client_ip, db)
+    device_auth.require_allowed_device(request, db, client_ip)
 
     now   = datetime.now(VN_TZ)
     today = now.date().isoformat()
@@ -115,12 +119,24 @@ async def public_face_checkin(
             "msg": "Chưa có nhân viên nào đăng ký khuôn mặt",
         })
 
-    threshold = float(get_config(db, "face_threshold"))
+    threshold = float(get_config(db, "face_threshold"))                    # ngưỡng bộ LBP cũ
+    deep_threshold = float(get_config(db, "face_match_threshold"))         # ngưỡng bộ học sâu
 
     # ── Nhận diện bằng hàm dùng chung ────────────────────────────────────────
-    result = unified_face_match(employees, payload.image_base64, threshold)
+    result = unified_face_match(employees, payload.image_base64, threshold, deep_threshold)
 
     if not result["matched"]:
+        # Từ 2 nhân viên trở lên cùng khớp → ghi nhận xung đột, yêu cầu đăng ký lại khi lặp lại nhiều lần.
+        # Không trả tên các nhân viên liên quan ra màn hình công khai.
+        if result.get("error_code") == "DUPLICATE_FACE":
+            info = report_duplicate(db, result["candidates"], now)
+            raise HTTPException(status_code=409, detail={
+                "code":       "DUPLICATE_FACE",
+                "msg":        "Khuôn mặt khớp với nhiều nhân viên nên không thể xác định danh tính. "
+                              "Hệ thống đã ghi nhận và sẽ yêu cầu các nhân viên liên quan đăng ký lại khuôn mặt.",
+                "confidence": result["confidence"],
+                "reregister_requested": info["required"],
+            })
         raise HTTPException(status_code=404, detail={
             "code":       result["error_code"],
             "msg":        result["error_msg"],
@@ -138,6 +154,7 @@ async def public_face_checkin(
         models.Attendance.employee_id == best_emp.id,
         models.Attendance.date == today,
     ).first()
+    rules = load_rules(db)   # giờ làm, mốc trễ, nghỉ trưa, ... (bảng system_configs)
 
     if record:
         if record.check_out:
@@ -145,6 +162,8 @@ async def public_face_checkin(
                 "code": "ALREADY_CHECKED_OUT",
                 "msg":  f"{best_emp.full_name} đã điểm danh ra ca rồi.",
             })
+        # Tính số liệu ngày công tại thời điểm check-out
+        calc = calc_day(record.check_in, now, rules, record.note, is_today=True)
         record.check_out = now
         db.commit()
         event = {
@@ -155,14 +174,21 @@ async def public_face_checkin(
             "confidence":     best_sim,
             "confidence_pct": f"{best_sim*100:.1f}%",
             "time":           now.isoformat(),
+            # Về sớm: early_minutes > 0 nghĩa là check-out trước giờ kết thúc ca
+            "early_leave":    calc["early_minutes"] > 0,
+            "early_minutes":  calc["early_minutes"],
+            "late_minutes":   calc["late_minutes"],
+            "work_minutes":   calc["work_minutes"],
+            "work_credit":    calc["work_credit"],
+            "overtime_minutes": calc["overtime_minutes"],
+            "work_end":       fmt_hhmm(rules.work_end),
         }
         # Broadcast realtime đến tất cả màn hình kiosk đang mở
         asyncio.create_task(notify_attendance(event))
         return event
     else:
-        late_hour   = int(get_config(db, "late_hour"))
-        late_minute = int(get_config(db, "late_minute"))
-        status = "late" if (now.hour > late_hour or (now.hour == late_hour and now.minute >= late_minute)) else "present"
+        status = "late" if is_late(now, rules) else "present"
+        calc   = calc_day(now, None, rules, is_today=True)
 
         db.add(models.Attendance(
             employee_id=best_emp.id,
@@ -180,7 +206,9 @@ async def public_face_checkin(
             "confidence":      best_sim,
             "confidence_pct":  f"{best_sim*100:.1f}%",
             "status":          status,
-            "late_threshold":  f"{late_hour:02d}:{late_minute:02d}",
+            "late_threshold":  fmt_hhmm(rules.late_from),
+            "work_start":      fmt_hhmm(rules.work_start),
+            "late_minutes":    calc["late_minutes"],   # số phút trễ so với giờ bắt đầu làm
             "time":            now.isoformat(),
         }
         # Broadcast realtime đến tất cả màn hình kiosk đang mở
@@ -198,8 +226,10 @@ def get_today_feed(db: Session = Depends(get_db)):
         models.Attendance.date == today
     ).order_by(models.Attendance.check_in.desc()).all()
 
+    rules = load_rules(db)
     feed = []
     for att, emp in records:
+        calc = calc_day(att.check_in, att.check_out, rules, att.note, is_today=True)
         if att.check_out:
             feed.append({
                 "action": "check_out",
@@ -209,6 +239,9 @@ def get_today_feed(db: Session = Depends(get_db)):
                 "confidence": att.confidence,
                 "status": att.status,
                 "time": att.check_out.isoformat() if att.check_out else None,
+                "early_minutes": calc["early_minutes"],
+                "overtime_minutes": calc["overtime_minutes"],
+                "work_credit": calc["work_credit"],
             })
         if att.check_in:
             feed.append({
@@ -219,6 +252,7 @@ def get_today_feed(db: Session = Depends(get_db)):
                 "confidence": att.confidence,
                 "status": att.status,
                 "time": att.check_in.isoformat() if att.check_in else None,
+                "late_minutes": calc["late_minutes"],
             })
     feed.sort(key=lambda x: x["time"] or "", reverse=True)
     return feed[:50]

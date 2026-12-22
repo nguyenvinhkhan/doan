@@ -24,7 +24,7 @@ export default function EmployeeLogin() {
       // Lưu token nhân viên riêng
       localStorage.setItem("employee_token", access_token);
       localStorage.setItem("employee_user", JSON.stringify(user));
-      navigate("/register-face-employee");
+      navigate("/my-attendance");
     } catch (err) {
       setError(err.response?.data?.detail || "Đăng nhập thất bại. Kiểm tra lại tên đăng nhập và mật khẩu.");
     } finally {
@@ -38,7 +38,7 @@ export default function EmployeeLogin() {
         {/* Logo */}
         <div style={S.logo}>👤</div>
         <h2 style={S.title}>Cổng nhân viên</h2>
-        <p style={S.sub}>Đăng nhập để đăng ký khuôn mặt</p>
+        <p style={S.sub}>Đăng nhập để xem chấm công và đăng ký khuôn mặt</p>
 
         {/* Form */}
         <div style={S.field}>

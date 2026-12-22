@@ -4,7 +4,7 @@ from apscheduler.triggers.cron import CronTrigger
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from database import Base, engine
-from routes import auth_route, employee_route, attendance_route, config_route, public_route, export_route, proxy_route
+from routes import auth_route, employee_route, attendance_route, config_route, public_route, export_route, face_conflict_route, device_route
 from websocket import router as ws_router
 import models  # noqa: F401
 from ai.detector import cache_load_all
@@ -27,6 +27,18 @@ def run_migrations():
                     WHERE table_name='attendances' AND column_name='note'
                 ) THEN
                     ALTER TABLE attendances ADD COLUMN note TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name='employees' AND column_name='face_reregister_required'
+                ) THEN
+                    ALTER TABLE employees ADD COLUMN face_reregister_required BOOLEAN NOT NULL DEFAULT FALSE;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name='employees' AND column_name='face_reregister_reason'
+                ) THEN
+                    ALTER TABLE employees ADD COLUMN face_reregister_reason VARCHAR(20);
                 END IF;
             END$$;
         """))
@@ -82,6 +94,20 @@ async def lifespan(app: FastAPI):
         cache_load_all(active_emps)
     finally:
         db3.close()
+
+    # Nạp sẵn model học sâu (tránh chậm ở lần quét đầu) và yêu cầu nhân viên còn dùng
+    # bản mã hóa cũ (LBP) đăng ký lại để chuyển sang bộ nhận diện chính xác hơn
+    try:
+        import face_conflict
+        db4 = SessionLocal()
+        try:
+            n = face_conflict.flag_legacy_faces(db4)
+            if n:
+                print(f"[INIT] {n} nhân viên dùng khuôn mặt bản cũ → yêu cầu đăng ký lại")
+        finally:
+            db4.close()
+    except Exception as e:
+        print(f"[WARN] Không kiểm tra được khuôn mặt bản cũ: {e}")
 
     # ── Catch-up: chạy bù nếu server bị ngủ lúc 00:05 ─────────────────────────
     try:
@@ -212,7 +238,8 @@ app.include_router(employee_route.router,   prefix="/api/employees",  tags=["Emp
 app.include_router(attendance_route.router, prefix="/api/attendance", tags=["Attendance"])
 app.include_router(config_route.router,     prefix="/api/configs",    tags=["Configs"])
 app.include_router(export_route.router,     prefix="/api/export",     tags=["Export"])
-app.include_router(proxy_route.router,      prefix="/proxy",          tags=["Proxy"])
+app.include_router(face_conflict_route.router, prefix="/api/face-conflicts", tags=["FaceConflicts"])
+app.include_router(device_route.router,     prefix="/api/devices",    tags=["Devices"])
 
 # Route công khai (không cần đăng nhập)
 app.include_router(public_route.router,     prefix="/public",         tags=["Public"])
