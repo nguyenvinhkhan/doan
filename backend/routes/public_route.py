@@ -59,7 +59,7 @@ def _check_employee_cooldown(emp_id: int):
         if remaining > 0:
             raise HTTPException(status_code=429, detail={
                 "code": "EMPLOYEE_COOLDOWN",
-                "msg":  f"Vừa điểm danh xong. Vui lòng chờ {int(remaining)} giây.",
+                "msg":  f"Vừa checkin xong. Vui lòng chờ {int(remaining)} giây.",
             })
         _emp_cooldown[emp_id] = now
 
@@ -160,7 +160,7 @@ async def public_face_checkin(
         if record.check_out:
             raise HTTPException(status_code=400, detail={
                 "code": "ALREADY_CHECKED_OUT",
-                "msg":  f"{best_emp.full_name} đã điểm danh ra ca rồi.",
+                "msg":  f"{best_emp.full_name} đã checkout.",
             })
         # Tính số liệu ngày công tại thời điểm check-out
         calc = calc_day(record.check_in, now, rules, record.note, is_today=True)
