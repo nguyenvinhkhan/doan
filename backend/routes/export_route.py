@@ -107,7 +107,7 @@ def export_attendance(
     # Tiêu đề
     ws1.merge_cells("A1:N1")
     title_cell = ws1["A1"]
-    title_cell.value = f"BÁO CÁO CHẤM CÔNGCÔNG THÁNG {m:02d}/{y}"
+    title_cell.value = f"BÁO CÁO CHẤM CÔNG THÁNG {m:02d}/{y}"
     title_cell.font = Font(name="Arial", bold=True, size=14, color="FFFFFF")
     title_cell.fill = PatternFill("solid", start_color="00335C", end_color="00335C")
     title_cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -288,7 +288,7 @@ def export_attendance(
     wb.save(buf)
     buf.seek(0)
 
-    filename = f"cham_cong_{y}_{m:02d}.xlsx"
+    filename = f"bang_cham_cong_{y}_{m:02d}.xlsx"
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
