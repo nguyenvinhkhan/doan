@@ -163,7 +163,7 @@ export default function Dashboard() {
       {/* Charts */}
       <div style={styles.charts}>
         <div style={styles.chartBox}>
-          <h3 style={styles.chartTitle}>Điểm danh 14 ngày qua</h3>
+          <h3 style={styles.chartTitle}>Lịch sử chấm công 14 ngày qua</h3>
           <ResponsiveContainer width="100%" height={200}>
             <AreaChart data={daily}>
               <defs>
@@ -207,7 +207,7 @@ export default function Dashboard() {
 
       {/* Recent attendance table */}
       <div style={styles.tableBox}>
-        <h3 style={styles.chartTitle}>Điểm danh gần đây</h3>
+        <h3 style={styles.chartTitle}>Chấm công gần đây</h3>
         <table style={styles.table}>
           <thead>
             <tr>
