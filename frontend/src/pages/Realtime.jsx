@@ -405,7 +405,7 @@ export default function Realtime() {
             {!stream && (
               <div style={S.videoPlaceholder}>
                 <div style={S.camIcon}>📷</div>
-                <p style={S.camHint}>Bật camera để bắt đầu checkin</p>
+                <p style={S.camHint}>Bật camera để bắt đầu nhận diện</p>
                 <div style={S.camBtns}>
                   <button onClick={startWebcam} style={S.btnPrimary}>▶ Bật camera</button>
                 </div>
