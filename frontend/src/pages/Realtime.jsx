@@ -454,7 +454,7 @@ export default function Realtime() {
             <div style={S.controls}>
               <button onClick={captureAndSend} disabled={scanning}
                 style={{ ...S.btnCapture, ...(faceDetected ? {} : { opacity: 0.6 }) }}>
-                {scanning ? "⏳ Đang quét..." : "📸 Checkin"}
+                {scanning ? "⏳ Đang quét..." : "📸 Quét"}
               </button>
               <button onClick={toggleAuto}
                 style={{ ...S.btnAuto, ...(autoScan ? S.btnAutoOn : {}) }}>
@@ -466,7 +466,7 @@ export default function Realtime() {
 
           {/* Gợi ý khi auto bật nhưng chưa có mặt */}
           {autoScan && stream && !faceDetected && !scanning && (
-            <div style={S.hint}>💡 Đứng trước camera để tự động checkincheckin</div>
+            <div style={S.hint}>💡 Đứng trước camera để tự động nhận diện</div>
           )}
 
           {/* Kết quả */}
@@ -538,7 +538,7 @@ export default function Realtime() {
             <span style={S.feedCount}>{feed.length} sự kiện</span>
           </div>
           <div style={S.feedList}>
-            {feed.length === 0 && <div style={S.feedEmpty}>Chưa có checkincheckin nào hôm nay</div>}
+            {feed.length === 0 && <div style={S.feedEmpty}>Chưa có checkin nào hôm nay</div>}
             {feed.map((f, i) => (
               <div key={i} style={{ ...S.feedItem, borderLeftColor: f.action === "check_in" ? "#00ff88" : "#00e5ff" }}>
                 <div style={S.feedName}>{f.employee || "—"}</div>
