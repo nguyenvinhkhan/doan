@@ -369,8 +369,8 @@ export default function Realtime() {
       <div style={S.header}>
         <div style={S.brand}>
           <div style={S.brandDot} />
-          <span style={S.brandText}>FaceAttend</span>
-          <span style={S.brandSub} className="fa-brand-sub">Hệ thống điểm danh</span>
+          <span style={S.brandText}>Nguyễn Vĩnh Khan</span>
+          <span style={S.brandSub} className="fa-brand-sub">Hệ thống chấm công</span>
         </div>
         <div style={S.clock}>
           <div style={S.clockTime} className="fa-clock-time">
@@ -405,7 +405,7 @@ export default function Realtime() {
             {!stream && (
               <div style={S.videoPlaceholder}>
                 <div style={S.camIcon}>📷</div>
-                <p style={S.camHint}>Bật camera để bắt đầu điểm danh</p>
+                <p style={S.camHint}>Bật camera để bắt đầu checkin</p>
                 <div style={S.camBtns}>
                   <button onClick={startWebcam} style={S.btnPrimary}>▶ Bật camera</button>
                 </div>
@@ -454,7 +454,7 @@ export default function Realtime() {
             <div style={S.controls}>
               <button onClick={captureAndSend} disabled={scanning}
                 style={{ ...S.btnCapture, ...(faceDetected ? {} : { opacity: 0.6 }) }}>
-                {scanning ? "⏳ Đang quét..." : "📸 Điểm Danh"}
+                {scanning ? "⏳ Đang quét..." : "📸 Checkin"}
               </button>
               <button onClick={toggleAuto}
                 style={{ ...S.btnAuto, ...(autoScan ? S.btnAutoOn : {}) }}>
@@ -466,7 +466,7 @@ export default function Realtime() {
 
           {/* Gợi ý khi auto bật nhưng chưa có mặt */}
           {autoScan && stream && !faceDetected && !scanning && (
-            <div style={S.hint}>💡 Đứng trước camera để tự động điểm danh</div>
+            <div style={S.hint}>💡 Đứng trước camera để tự động checkincheckin</div>
           )}
 
           {/* Kết quả */}
@@ -538,7 +538,7 @@ export default function Realtime() {
             <span style={S.feedCount}>{feed.length} sự kiện</span>
           </div>
           <div style={S.feedList}>
-            {feed.length === 0 && <div style={S.feedEmpty}>Chưa có điểm danh nào hôm nay</div>}
+            {feed.length === 0 && <div style={S.feedEmpty}>Chưa có checkincheckin nào hôm nay</div>}
             {feed.map((f, i) => (
               <div key={i} style={{ ...S.feedItem, borderLeftColor: f.action === "check_in" ? "#00ff88" : "#00e5ff" }}>
                 <div style={S.feedName}>{f.employee || "—"}</div>
