@@ -18,12 +18,12 @@ export default function Navbar() {
     <nav style={styles.nav}>
       <div style={styles.brand}>
         <span style={styles.dot} />
-        <span style={styles.brandText}>FaceAttend</span>
+        <span style={styles.brandText}>Nguyễn Vĩnh Khan</span>
       </div>
 
       {/* Link tới trang điểm danh công khai */}
       <a href="/checkin" target="_blank" rel="noreferrer" style={styles.publicLink}>
-        📷 Mở trang điểm danh ↗
+        📷 Mở trang checkin ↗
       </a>
 
       <div style={styles.links}>
